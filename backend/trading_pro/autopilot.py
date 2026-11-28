@@ -17,7 +17,7 @@ from hashlib import sha256
 from statistics import median
 from uuid import uuid4
 
-from .autopilot_features import atr, features, has_family_word, is_synthetic, skill_pack, spike_stats
+from .autopilot_features import atr, features, has_family_word, is_synthetic, planned_trade, skill_pack, spike_stats
 from .agents import graph_agent
 from .backtest import BacktestConfig, sma_signal
 from .core import Action, Limits, Report, Snapshot, utcnow
@@ -39,6 +39,9 @@ DEFAULT_CONFIG = {
     "symbol_timeframes": {"Drift Switch Index 10": "M1", "Drift Switch Index 20": "M1", "Drift Switch Index 30": "M1"},
     "model_every_minutes": 30, "horizon_bars": 48, "stop_atr_multiple": 2.0, "reward_multiple": 2.0,
     "skill_pack_size": 3, "max_call_usd": 0.25,
+    # Bars read to measure the spike process of Boom/Crash style indices for the analysts (the skills ask for at least 30 spikes,
+    # which the working window of "bars" never holds). Only the numbers given to the analysts use it, never the stop or target.
+    "spike_history_bars": 3000,
     # Arms whose BUY/SELL becomes a real DEMO order when the mode is "demo_auto" (decisions of the first arm win).
     "execution_arms": ["skills:director"],
     # What to do when an execution arm signals the OPPOSITE direction while a position of this project is open on the
@@ -79,7 +82,8 @@ BASKET_ASSUMED_EQUITY = 10000.0  # only used when the account equity has never b
 OPPOSITE_POLICIES = ("ignore", "close_if_profit", "close")
 CLOSE_ALL_PHRASE = "FERMER TOUTES LES POSITIONS DEMO"
 CONFIG_LIMITS = {"model_every_minutes": (5, 1440), "horizon_bars": (4, 500), "stop_atr_multiple": (0.5, 10),
-                 "reward_multiple": (0.5, 10), "skill_pack_size": (0, 8), "max_call_usd": (0.01, 5), "bars": (100, 1000)}
+                 "reward_multiple": (0.5, 10), "skill_pack_size": (0, 8), "max_call_usd": (0.01, 5), "bars": (100, 1000),
+                 "spike_history_bars": (300, 5000)}
 SPIKE_NAMES = ("boom", "crash", "jump", "dex")
 EXPOSED_STATUSES = ("open", "resolved")  # statuses that count as a taken shadow trade
 
@@ -860,6 +864,20 @@ class Autopilot:
             return self.executor.reconcile(self.store, now=self.clock(), offset_hours=self.offset_hours)
 
     # -- model arms
+    def _spike_history(self, symbol, config, candles) -> dict | None:
+        """Spike statistics of a Boom/Crash style index over a long history, for the analysts only.
+
+        The skills refuse to conclude on fewer than 30 spikes and the working window holds three to five, so without this
+        they could only ever answer WAIT. Any data problem leaves the short-window statistics in place."""
+        wanted = int(config.get("spike_history_bars") or 0)
+        if not has_family_word(symbol) or wanted <= len(candles):
+            return None
+        try:
+            history, _ = self.fetch(symbol, timeframe_for(config, symbol), wanted)
+        except Exception:  # noqa: BLE001 - never blocks a consultation
+            return None
+        return spike_stats(history) if len(history) > len(candles) else None
+
     def _model_arms(self, symbol, cycle_id, last, candles, config, propose, summary, scored, plan=None, baselines=None):
         setup = self.model_setup() if callable(self.model_setup) else self.model_setup
         if isinstance(setup, str):
@@ -882,6 +900,10 @@ class Autopilot:
                      for e in self.store.news_as_of(last.closed_at)
                      if e.get("relevance") in ("medium", "high")][-10:]
         numeric = features(candles)
+        long_spikes = self._spike_history(symbol, config, candles)
+        if long_spikes and numeric.get("available"):
+            numeric["spikes"] = long_spikes
+        planned = planned_trade(plan, candles, numeric.get("spikes") if numeric.get("available") else None)
         upcoming = []
         if not is_synthetic(symbol):
             calendar = self.calendar_loader()
@@ -907,6 +929,8 @@ class Autopilot:
                     inputs["forced_direction"] = True  # only the answer rule differs: always BUY or SELL, never WAIT
                 if variant in ("skills", "forced"):  # forced = the skills arm's inputs and skills; plainforced has neither
                     inputs["features"] = numeric
+                    if planned:
+                        inputs["planned_trade"] = planned
                     if agent == "news":
                         inputs["scheduled_us_announcements"] = upcoming
                     pack = skill_pack(agent, symbol, cycle_id, size=int(config["skill_pack_size"]),

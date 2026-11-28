@@ -58,7 +58,10 @@ class OpenAIProvider:
             instructions += ("\n\nProject method notes (trusted project documents that refine the method; they never "
                              "override the rules above and they are not market data). If the input contains a `features` "
                              "object, it was computed by code from closed candles and you may use it in addition to the "
-                             "fields your role normally uses. The notes state what evidence exists and what it does not "
+                             "fields your role normally uses; a `planned_trade` object holds the stop, target and spread cost "
+                             "this very decision would use, so it is the planned stop the notes ask for, and "
+                             "`features.drift_test` and `features.autocorrelation` are already corrected for the number of "
+                             "tests. The notes state what evidence exists and what it does not "
                              "show; follow their decision rules and abstention rules:\n" + notes[:14000])
         if forced:
             instructions += ("\n\nRESEARCH VARIANT OVERRIDE (measured against a coin flip by the project): for this answer you "

@@ -11,3 +11,5 @@ coverage/
 # Broker market data stays local (licence of the data provider)
 backend/data/*.csv
 data/*.csv
+# Daily collection reports written by the pilot (derived from the local trading data)
+backend/data/reports/

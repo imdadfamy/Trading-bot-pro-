@@ -10,7 +10,7 @@ import json
 import re
 from hashlib import sha256
 from pathlib import Path
-from statistics import mean
+from statistics import NormalDist, mean
 
 from .market import Candle, session_label
 
@@ -125,6 +125,59 @@ def drift_stats(closes: list[float], window: int = 60) -> dict | None:
     return {"window_bars": window, "mean_return_per_bar": round(mean(moves), 8), "t_statistic": round(t, 2) if t is not None else None}
 
 
+def drift_test(**named) -> dict | None:
+    """The drift t statistics read together, with the critical value corrected for the number of tests read (Bonferroni, 5 %).
+
+    The skills ask for a corrected test before any trend is believed; this hands it to the analyst already computed.
+    """
+    valid = {label: s for label, s in named.items() if s and s.get("t_statistic") is not None}
+    if not valid:
+        return None
+    critical = NormalDist().inv_cdf(1 - 0.05 / (2 * len(valid)))
+    return {"tests_run": len(valid), "family_alpha": 0.05, "critical_abs_t": round(critical, 2),
+            "significant": {label: abs(s["t_statistic"]) >= critical for label, s in valid.items()},
+            "note": "|t| must reach critical_abs_t, which already accounts for the number of windows read"}
+
+
+def autocorrelation(closes: list[float]) -> dict | None:
+    """First-order autocorrelation of the returns and of their absolute values, with a corrected 95 % band (two tests)."""
+    returns = [closes[i] / closes[i - 1] - 1 for i in range(1, len(closes))]
+    if len(returns) < 50:
+        return None
+
+    def lag1(values):
+        centre = mean(values)
+        spread = sum((v - centre) ** 2 for v in values)
+        if spread == 0:
+            return None
+        return sum((a - centre) * (b - centre) for a, b in zip(values, values[1:])) / spread
+    plain, absolute = lag1(returns), lag1([abs(r) for r in returns])
+    band = NormalDist().inv_cdf(1 - 0.05 / 4) / len(returns) ** 0.5
+    return {"observations": len(returns), "lag1_returns": None if plain is None else round(plain, 3),
+            "lag1_abs_returns": None if absolute is None else round(absolute, 3), "corrected_band": round(band, 3),
+            "returns_dependent": plain is not None and abs(plain) > band,
+            "volatility_clustered": absolute is not None and abs(absolute) > band,
+            "note": "a value outside the corrected band is evidence of dependence; inside it, nothing can be claimed"}
+
+
+def planned_trade(plan: dict | None, candles: list[Candle], spikes: dict | None) -> dict | None:
+    """The stop, target and cost the decision would really use, so the skills can price it (cost in R, gap risk)."""
+    if not plan or not plan.get("stop_distance"):
+        return None
+    last = candles[-1]
+    stop = plan["stop_distance"]
+    spread = max(last.ask - last.bid, 0.0)
+    out = {"stop_distance": stop, "target_distance": round(stop * plan["reward_multiple"], 8),
+           "reward_multiple": plan["reward_multiple"], "horizon_bars": plan["horizon_bars"], "stop_basis": plan["stop_basis"],
+           "spread": round(spread, 6), "cost_r": round(spread / stop, 4),
+           "note": "the stop and target this very decision would use; cost_r is one spread as a share of the stop"}
+    if spikes and spikes.get("p90_move_pct"):
+        p90 = spikes["p90_move_pct"] / 100 * last.close
+        out["p90_spike_move_price"] = round(p90, 6)
+        out["p90_spike_to_stop"] = round(p90 / stop, 3)
+    return out
+
+
 def features(candles: list[Candle]) -> dict:
     """Reproducible numeric description of the last closed bars (no look-ahead)."""
     if len(candles) < 30:
@@ -145,6 +198,7 @@ def features(candles: list[Candle]) -> dict:
     percentile = (sum(h <= value for h in history) / len(history)) if history and value else None
     volumes = [c.tick_volume for c in candles[-21:-1]]
     spread = max(last.ask - last.bid, 0.0)
+    drift_long, drift_short = drift_stats([c.close for c in candles]), drift_stats([c.close for c in candles], 20)
     return {
         "available": True,
         "atr_14": round(value, 6) if value else None,
@@ -155,8 +209,9 @@ def features(candles: list[Candle]) -> dict:
         "structure": structure,
         "tick_volume_ratio": round(last.tick_volume / mean(volumes), 3) if volumes and mean(volumes) > 0 else None,
         "spread": round(spread, 6), "spread_to_atr": round(spread / value, 4) if value else None,
-        "rsi_14": rsi([c.close for c in candles]), "drift": drift_stats([c.close for c in candles]),
-        "drift_short": drift_stats([c.close for c in candles], 20),
+        "rsi_14": rsi([c.close for c in candles]), "drift": drift_long, "drift_short": drift_short,
+        "drift_test": drift_test(drift_60=drift_long, drift_20=drift_short),
+        "autocorrelation": autocorrelation([c.close for c in candles]),
         "spikes": spike_stats(candles), "setup_ma_rsi": ma_rsi_setup(candles, value),
         "session": session_label(last.closed_at),
         "last_closed_at": last.closed_at.isoformat(),

@@ -14,7 +14,7 @@
 | Règle simple | croisement de moyennes 5/20 (référence du cahier des charges) |
 | Analyste de base | tendance 5/20 sans IA |
 | Agents IA sans compétences | analyste graphique, quantitatif, veilleur (or seulement), directeur par accord de deux analystes |
-| Agents IA + compétences | mêmes agents, avec indicateurs calculés par code (ATR, RSI, dérive, pics, swings, fourchette, volume) et 3 compétences tirées au sort à chaque cycle |
+| Agents IA + compétences | mêmes agents, avec indicateurs calculés par code (ATR, RSI, dérive avec seuil corrigé, autocorrélation, pics mesurés sur un long historique, swings, fourchette, volume), le stop et le coût prévus pour cette décision (`planned_trade`) et 3 compétences tirées au sort à chaque cycle |
 | Agents IA + compétences, direction forcée | mêmes données, mais l'analyste doit choisir achat ou vente ; comparé au pile ou face |
 | Pile ou face | achat ou vente tiré au hasard à chaque cycle : la référence du hasard |
 | **Directeur IA** (`ai:director`) | une IA qui lit **tous les rapports** de la consultation (analystes, règles de base, coût en R, indicateurs, annonces) et tranche ; pour l'or et les Drift Switch seulement, elle voit aussi les 4 consultations précédentes (votes et prix) pour vérifier qu'une dérive persiste. Elle ignore l'historique sur Boom, Crash et Volatility (sans mémoire). Comparée au directeur par vote et au pile ou face ; n'est pas l'ordre par défaut |
