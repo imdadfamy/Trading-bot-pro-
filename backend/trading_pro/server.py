@@ -59,7 +59,7 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                             "/labels.json": ("labels.json", "application/json; charset=utf-8")}
             if path in static_files:
                 return self._static(*static_files[path])
-            if path in {"/settings", "/audit", "/audit/integrity", "/export/signals.csv", "/orders/intents"} and not self._authorized():
+            if path in {"/settings", "/audit", "/audit/integrity", "/export/signals.csv", "/orders/intents", "/accounts"} and not self._authorized():
                 return self._json(403, {"error": "Operator authentication required"})
             if path == "/export/signals.csv":
                 from .exports import signals_csv
@@ -70,6 +70,8 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                 days = int(raw) if raw.isdigit() else 7
                 text = weekly_report.build_report(service.store, days=days)["markdown"]
                 return self._download(text.encode("utf-8"), f"rapport-{days}-jours.md", "text/markdown; charset=utf-8")
+            if path == "/accounts":
+                return self._json(200, service.accounts.list())
             if path == "/audit":
                 return self._json(200, service.store.journal.events(100))
             if path == "/audit/integrity":
@@ -124,6 +126,28 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                     return self._json(409, {"error": str(exc)})
                 except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
                     return self._json(400, {"error": str(exc)})
+            if urlsplit(self.path).path in ("/accounts", "/accounts/test", "/accounts/update", "/accounts/recheck", "/accounts/delete"):
+                route, author = urlsplit(self.path).path, self.headers.get("X-Operator-Name", "local-operator")
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if size <= 0 or size > 4096:
+                        return self._json(413, {"error": "Invalid request size"})
+                    body = json.loads(self.rfile.read(size))
+                    accounts = service.accounts
+                    if route == "/accounts":
+                        return self._json(201, {"account": accounts.create(body, author)})
+                    if route == "/accounts/test":
+                        return self._json(200, {"check": accounts.test(body)})
+                    if route == "/accounts/update":
+                        return self._json(200, {"account": accounts.update(str(body.get("id", "")), body.get("patch") or {}, author)})
+                    if route == "/accounts/recheck":
+                        return self._json(200, {"account": accounts.recheck(str(body.get("id", "")), author)})
+                    accounts.delete(str(body.get("id", "")), author)
+                    return self._json(200, {"deleted": True})
+                except (ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as exc:
+                    return self._json(400, {"error": str(exc)})
+                except (RuntimeError, OSError) as exc:  # a refused connection, MetaTrader missing, a disk problem
+                    return self._json(409, {"error": str(exc)})
             if urlsplit(self.path).path == "/autopilot/grid":
                 from . import autopilot
                 try:
@@ -237,6 +261,14 @@ def main():
                                         executor=executor, limits_provider=service.limits,
                                         risk_provider=lambda: service.settings()["settings"]["risk"])
             runner = autopilot.AutopilotRunner(pilot, report_dir=Path(args.database).parent / "reports")
+            from .accounts import AccountService
+            folder = Path(args.database).resolve().parent
+            service.accounts = AccountService(service.store, folder / "vault", folder / "terminals", lock=pilot._lock)
+            try:
+                login, server, _ = autopilot_runtime.credentials_from_env()
+                service.accounts.ensure_primary(login=login, server=server, terminal_path=service.accounts.primary_terminal)
+            except (ValueError, RuntimeError, KeyError):
+                pass  # no account configured in .env.local: the registry simply starts empty
             runner.start()  # follows the persisted mode: stays idle while it is "off", resumes after a restart
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(service, os.getenv("TIP_OPERATOR_KEY"), runner))
     print(f"Local API: http://127.0.0.1:{args.port} (read-only analysis, no broker orders)")

@@ -85,6 +85,10 @@ class ResearchStore:
             CREATE TABLE IF NOT EXISTS direction_scores (
               decision_id TEXT PRIMARY KEY, resolved_at TEXT NOT NULL, horizon_bars INTEGER NOT NULL,
               score REAL NOT NULL, FOREIGN KEY(decision_id) REFERENCES decisions(decision_id));
+            CREATE TABLE IF NOT EXISTS accounts (
+              account_id TEXT PRIMARY KEY, label TEXT NOT NULL, kind TEXT NOT NULL, login INTEGER NOT NULL, server TEXT NOT NULL,
+              access TEXT NOT NULL DEFAULT 'trading', terminal_path TEXT NOT NULL DEFAULT '', secret_source TEXT NOT NULL DEFAULT 'vault',
+              active INTEGER NOT NULL DEFAULT 0, dedicated INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_check TEXT);
             CREATE TABLE IF NOT EXISTS grid_cycles (
               cycle_id TEXT PRIMARY KEY, kind TEXT NOT NULL, variant TEXT NOT NULL, symbol TEXT NOT NULL,
               started_at TEXT NOT NULL, ended_at TEXT NOT NULL, side TEXT NOT NULL, positions INTEGER NOT NULL,

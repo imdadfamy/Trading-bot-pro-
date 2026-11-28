@@ -13,3 +13,6 @@ backend/data/*.csv
 data/*.csv
 # Daily collection reports written by the pilot (derived from the local trading data)
 backend/data/reports/
+# Passwords (encrypted with the Windows user key) and private MetaTrader copies of connected accounts: never committed
+backend/data/vault/
+backend/data/terminals/

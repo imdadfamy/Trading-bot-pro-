@@ -1,9 +1,9 @@
 "use strict";
-const pages = ["Command Center","AI Agents","Skills Library","Market Intelligence","Trading Terminal","Session Analytics","Strategy Lab","AI Memory","Risk Center","API & Integrations","Budget Center","Weekly Report","Settings"];
+const pages = ["Command Center","AI Agents","Skills Library","Market Intelligence","Trading Terminal","Session Analytics","Strategy Lab","AI Memory","Risk Center","API & Integrations","Budget Center","Weekly Report","Accounts","Settings"];
 const endpoints = {
   "AI Agents":"/autopilot/analyses","Skills Library":"/skills","Market Intelligence":"/news/events",
   "Trading Terminal":"/signals","Session Analytics":"/sessions","Strategy Lab":"/backtests",
-  "AI Memory":"/memory","Risk Center":"/dashboard","API & Integrations":"/readiness","Budget Center":"/costs","Weekly Report":"/autopilot/report"
+  "AI Memory":"/memory","Risk Center":"/dashboard","API & Integrations":"/readiness","Budget Center":"/costs","Weekly Report":"/autopilot/report","Accounts":"/accounts"
 };
 let reportDays = 7;
 const nav = document.getElementById("navigation");
@@ -43,7 +43,7 @@ const labels = {
   "Command Center":"Vue d'ensemble", "AI Agents":"Agents IA", "Skills Library":"Compétences",
   "Market Intelligence":"Actualités et marché", "Trading Terminal":"Journal des signaux",
   "Session Analytics":"Sessions", "Strategy Lab":"Backtests", "AI Memory":"Mémoire collective",
-  "Risk Center":"Gestion des risques", "API & Integrations":"Intégrations", "Budget Center":"Budget IA", "Weekly Report":"Rapport de collecte", "Settings":"Paramètres"
+  "Risk Center":"Gestion des risques", "API & Integrations":"Intégrations", "Budget Center":"Budget IA", "Weekly Report":"Rapport de collecte", "Accounts":"Comptes", "Settings":"Paramètres"
 };
 const explanations = {
   "AI Agents":"Les analystes IA (graphique, quantitatif, et veilleur pour l'or) donnent leur avis à chaque consultation ; le directeur tranche. Voici ce qu'ils ont dit, « attente » compris, puis ce que leurs avis ont donné.",
@@ -56,6 +56,7 @@ const explanations = {
   "Risk Center":"L'arrêt des nouvelles entrées est actif par défaut et se lève seulement quand tu actives les ordres automatiques. Les limites de risque se règlent dans Paramètres.",
   "API & Integrations":"Cette page distingue la revue locale possible des conditions encore bloquantes pour les 14 jours en démo.",
   "Budget Center":"Quand les agents sont activés, chaque consultation de l'IA consomme du budget : la dépense réelle est mesurée ici. Un plafond peut être rétabli dans Paramètres.",
+  "Accounts":"Les comptes MetaTrader connectés à l'application, démo ou réels. Le type annoncé est toujours vérifié auprès de MetaTrader. Les mots de passe sont chiffrés avec ta session Windows et ne s'affichent plus après l'enregistrement.",
   "Weekly Report":"Ce que les agents ont appris sur la période, instrument par instrument, avec des conclusions dont les règles sont fixées à l'avance. Un fichier est aussi enregistré chaque jour dans le dossier des rapports."
 };
 function node(tag, className, text) {
@@ -621,6 +622,73 @@ function reportPage(data) {
   append(detail,info(data.reading_guide));
   const text=node("pre","report-text",data.markdown);append(detail,text);append(content,detail);
 }
+function accountsPage() {
+  const kindLabel={demo:"DÉMO",real:"RÉEL"};
+  append(content,info("Un compte connecté est vérifié auprès de MetaTrader : si tu annonces « réel » et que le compte est une démo (ou l'inverse), il est refusé. Les ordres sur les comptes ajoutés ici arrivent à l'étape suivante : pour l'instant, seul le compte principal passe des ordres."));
+  const top=card("Mes comptes MetaTrader");
+  const [keyLabel,keyInput]=formLabel("Clé opérateur (affichée dans la fenêtre noire)","password","");keyInput.autocomplete="off";
+  const load=node("button","","Afficher mes comptes");load.type="button";const note=node("div","form-note");const list=node("div","accounts-list");
+  append(top,keyLabel,load,note,list);append(content,top);
+  const headers=()=>({"X-Operator-Key":keyInput.value,"X-Operator-Name":"preview-local","Content-Type":"application/json"});
+  const post=(path,body)=>get(path,{method:"POST",headers:headers(),body:JSON.stringify(body)});
+  let terminals=[];
+  async function refresh(){
+    note.textContent="";
+    try{
+      const data=await get("/accounts",{headers:{"X-Operator-Key":keyInput.value}});terminals=data.terminals||[];list.replaceChildren();
+      if(!data.accounts.length)append(list,empty("Aucun compte pour le moment."));
+      data.accounts.forEach(a=>{
+        const item=node("div","account-card");const head=node("div","account-head");
+        append(head,node("span",`chip ${a.kind==="real"?"sell":"buy"}`,kindLabel[a.kind]),node("strong","",a.label),node("span","sub",`${a.login} · ${a.server}${a.primary?" · compte principal":""}${a.access==="investor"?" · lecture seule":""}`));
+        const check=a.last_check;
+        append(item,head,node("div","form-note",check?`${num(check.balance)} ${check.currency} de solde · ${num(check.equity)} d'équité · levier ${check.leverage ?? "?"} · trading ${check.trading_allowed?"autorisé":"non autorisé"} · « Trading algo » ${check.algo_allowed?"allumé":"éteint"} · ${check.symbols_total} instruments · vérifié ${when(check.checked_at)}`:a.primary?"Compte configuré dans .env.local, utilisé par le pilote.":"Pas encore vérifié."),
+          node("div","form-note",`MetaTrader : ${a.terminal||"—"}${a.dedicated_terminal?" (copie dédiée)":""} · mot de passe ${a.has_password?"enregistré et chiffré":"absent"}`));
+        const actions=node("div","pilot-actions");
+        const [activeLabel,active]=checkLabel(a.primary?"Actif (compte principal)":"Actif : prend les positions des signaux",a.active);active.disabled=a.primary||a.access==="investor";
+        active.addEventListener("change",async()=>{try{await post("/accounts/update",{id:a.id,patch:{active:active.checked}});refresh();}catch(error){active.checked=!active.checked;note.textContent=friendly(error);}});
+        append(actions,activeLabel);
+        if(!a.primary){
+          const again=node("button","","Tester à nouveau");again.type="button";
+          again.addEventListener("click",async()=>{again.disabled=true;try{await post("/accounts/recheck",{id:a.id});refresh();}catch(error){note.textContent=friendly(error);}again.disabled=false;});
+          const remove=node("button","danger","Supprimer");remove.type="button";
+          remove.addEventListener("click",async()=>{if(typeof confirm==="function"&&!confirm(`Supprimer le compte « ${a.label} » ? Son mot de passe enregistré est effacé.`))return;
+            try{await post("/accounts/delete",{id:a.id});refresh();}catch(error){note.textContent=friendly(error);}});
+          append(actions,again,remove);
+        }
+        append(item,actions);append(list,item);
+      });
+    }catch(error){note.textContent=friendly(error);}
+  }
+  load.addEventListener("click",refresh);
+  const formCard=card("Connecter un compte");formCard.hidden=true;
+  const buttons=node("div","pilot-actions");const demoButton=node("button","","Connecter un compte démo"),realButton=node("button","","Connecter un compte réel");
+  demoButton.type=realButton.type="button";append(buttons,demoButton,realButton);append(top,buttons);
+  let kind="demo";
+  const heading=node("div","info","");
+  const [nameLabel,nameInput]=formLabel("Nom du compte","text","");
+  const [loginLabel,loginInput]=formLabel("Identifiant (numéro du compte)","text","");loginInput.inputMode="numeric";loginInput.autocomplete="off";
+  const [serverLabel,serverInput]=formLabel("Serveur (copié depuis le courtier, ex. Deriv-Demo)","text","");serverInput.autocomplete="off";
+  const [passLabel,passInput]=formLabel("Mot de passe","password","");passInput.autocomplete="new-password";
+  const accessSelect=node("select");[["trading","Trading : mot de passe principal (les ordres seront possibles)"],["investor","Lecture seule : mot de passe investisseur (aucun ordre possible)"]].forEach(([v,t])=>{const o=node("option","",t);o.value=v;append(accessSelect,o);});
+  const accessLabel=node("label","","Accès");append(accessLabel,accessSelect);
+  const terminalSelect=node("select");const terminalLabel=node("label","","MetaTrader à utiliser");append(terminalLabel,terminalSelect);
+  const result=node("div","form-note");
+  const testButton=node("button","","Tester la connexion (sans enregistrer)"),saveButton=node("button","","Enregistrer le compte");testButton.type=saveButton.type="button";
+  const form=node("div","form");append(form,heading,nameLabel,loginLabel,serverLabel,passLabel,accessLabel,terminalLabel,testButton,saveButton,result);append(formCard,form);append(content,formCard);
+  function open(k){kind=k;formCard.hidden=false;
+    heading.textContent=k==="real"?"Compte RÉEL : le type est vérifié auprès de MetaTrader. Si le compte est en réalité une démo, il sera refusé. Le compte est enregistré inactif : il ne prendra aucune position tant que tu ne l'auras pas coché « Actif ».":"Compte DÉMO : le type est vérifié auprès de MetaTrader. Si le compte est en réalité un compte réel, il sera refusé.";
+    terminalSelect.replaceChildren();const first=node("option","","Créer une copie dédiée du MetaTrader (recommandé)");first.value="dedicated";append(terminalSelect,first);
+    terminals.forEach(t=>{const o=node("option","",`Utiliser l'installation : ${t.label}`);o.value=t.path;append(terminalSelect,o);});
+    result.textContent="";}
+  demoButton.addEventListener("click",()=>open("demo"));realButton.addEventListener("click",()=>open("real"));
+  const spec=()=>({label:nameInput.value,kind,login:loginInput.value,server:serverInput.value,password:passInput.value,access:accessSelect.value,terminal:terminalSelect.value});
+  testButton.addEventListener("click",async()=>{result.textContent="Connexion en cours…";testButton.disabled=true;
+    try{const data=await post("/accounts/test",spec());const c=data.check;result.textContent=`Connecté : compte ${kindLabel[c.kind]}, ${num(c.balance)} ${c.currency}, trading ${c.trading_allowed?"autorisé":"non autorisé"}, « Trading algo » ${c.algo_allowed?"allumé":"éteint"}, ${c.symbols_total} instruments (dont ${c.symbols_sample.join(", ")||"aucun de ceux suivis"}).`;}
+    catch(error){result.textContent=friendly(error);}testButton.disabled=false;});
+  saveButton.addEventListener("click",async()=>{result.textContent="Connexion et enregistrement en cours…";saveButton.disabled=true;
+    try{await post("/accounts",spec());passInput.value="";formCard.hidden=true;nameInput.value=loginInput.value=serverInput.value="";await refresh();note.textContent="Compte connecté et enregistré. Son mot de passe est chiffré.";}
+    catch(error){result.textContent=friendly(error);}saveButton.disabled=false;});
+}
 function settingsPage() {
   append(content,info("Les clés des fournisseurs restent côté serveur. La clé opérateur saisie ici n’est pas enregistrée."));
   const panel=card("Configuration versionnée");const form=node("div","form");
@@ -812,6 +880,7 @@ async function render(page) {
     content=liveContent;loadedPage=page;
   };
   if(page==="Settings"){settingsPage();finish();return;}
+  if(page==="Accounts"){accountsPage();finish();return;}
   const placeholder=refresh?null:node("div","loading-panel","Chargement des données locales…");
   if(placeholder)append(content,placeholder);
   try{await ensureLabels();if(page==="Command Center")await dashboard(sequence);else await generic(page,sequence);if(sequence===renderSequence&&placeholder)placeholder.remove();finish();}

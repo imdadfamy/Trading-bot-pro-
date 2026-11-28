@@ -37,6 +37,21 @@ class Service:
     def __init__(self, database: str, skills_root: str | None = None):
         self.store = ResearchStore(database)
         self.skills_root = Path(skills_root) if skills_root else Path(__file__).resolve().parents[2] / "skills"
+        self.database = database
+        self._accounts = None
+
+    @property
+    def accounts(self):
+        """The registry of trading accounts. Its vault and private terminals live next to the database, never inside it."""
+        if self._accounts is None:
+            from .accounts import AccountService
+            folder = Path(self.database).resolve().parent
+            self._accounts = AccountService(self.store, folder / "vault", folder / "terminals")
+        return self._accounts
+
+    @accounts.setter
+    def accounts(self, value):
+        self._accounts = value
 
     NOISY_EVENTS = {"autopilot.decision", "autopilot.cycle", "autopilot.scored", "market.snapshot", "signal.created",
                     "model.compared", "order.reserved", "order.result"}
