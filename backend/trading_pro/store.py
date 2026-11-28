@@ -85,6 +85,10 @@ class ResearchStore:
             CREATE TABLE IF NOT EXISTS direction_scores (
               decision_id TEXT PRIMARY KEY, resolved_at TEXT NOT NULL, horizon_bars INTEGER NOT NULL,
               score REAL NOT NULL, FOREIGN KEY(decision_id) REFERENCES decisions(decision_id));
+            CREATE TABLE IF NOT EXISTS grid_cycles (
+              cycle_id TEXT PRIMARY KEY, kind TEXT NOT NULL, variant TEXT NOT NULL, symbol TEXT NOT NULL,
+              started_at TEXT NOT NULL, ended_at TEXT NOT NULL, side TEXT NOT NULL, positions INTEGER NOT NULL,
+              step REAL, lot REAL, equity0 REAL, pnl REAL NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}');
             CREATE TABLE IF NOT EXISTS operational_state (
               name TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO operational_state(name,value) VALUES ('kill_switch','true');
@@ -236,6 +240,23 @@ class ResearchStore:
                        "stop_loss,take_profit,opened_at,max_age_seconds,state,detail,basket_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (decision_id, symbol, arm, side, volume, ticket, position_ticket, entry, stop_loss, take_profit,
                         opened_at.isoformat(), max_age_seconds, state, json.dumps(detail or {}, default=str), basket_id))
+
+    def record_grid_cycle(self, *, cycle_id, kind, variant, symbol, started_at, ended_at, side, positions, step, lot, equity0,
+                          pnl, reason, detail=None) -> None:
+        """One finished grid cycle, real (kind 'real') or simulated (kind 'sim', one variant per simulated grid)."""
+        with self.journal.connect() as db:
+            db.execute("INSERT OR REPLACE INTO grid_cycles VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (cycle_id, kind, variant, symbol, started_at, ended_at, side, positions, step, lot, equity0, round(pnl, 4),
+                        reason, json.dumps(detail or {}, default=str)))
+
+    def grid_cycles(self, *, since: str | None = None, until: str | None = None, kind: str | None = None) -> list[dict]:
+        query, args = "SELECT * FROM grid_cycles WHERE 1=1", []
+        for clause, value in (("ended_at>=?", since), ("ended_at<?", until), ("kind=?", kind)):
+            if value:
+                query += " AND " + clause
+                args.append(value)
+        with self.journal.connect() as db:
+            return [dict(r) for r in db.execute(query + " ORDER BY ended_at", args)]
 
     def basket_realised(self, basket_id: str) -> float:
         """Money already booked by the members of a basket that are closed (a partial basket keeps counting them)."""

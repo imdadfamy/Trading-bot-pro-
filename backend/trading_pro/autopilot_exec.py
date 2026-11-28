@@ -168,6 +168,30 @@ class Executor:
         finally:
             mt5.shutdown()
 
+    def grid_view(self, symbol: str, offset_hours: float = 0.0) -> dict:
+        """What the grid needs in ONE connection (read only): the quote, the money per price unit per lot, the account and
+        the project's positions on this instrument with their floating result."""
+        mt5, account = self._connect()
+        try:
+            info, tick = mt5.symbol_info(symbol), mt5.symbol_info_tick(symbol)
+            if info is None or tick is None:
+                raise Refused("no_tick", f"No quote for {symbol}: the market may be closed")
+            rows = []
+            for p in self._ours(mt5):
+                if p.symbol != symbol:
+                    continue
+                rows.append({"ticket": getattr(p, "ticket", None), "side": "BUY" if getattr(p, "type", 0) == 0 else "SELL",
+                             "volume": p.volume, "price_open": p.price_open, "price_current": getattr(p, "price_current", None),
+                             "sl": getattr(p, "sl", 0) or 0, "tp": getattr(p, "tp", 0) or 0,
+                             "profit": round((getattr(p, "profit", 0) or 0) + (getattr(p, "swap", 0) or 0), 2),
+                             "time": getattr(p, "time", 0) or 0})
+            return {"bid": tick.bid, "ask": tick.ask, "vpu": float(info.trade_tick_value) / float(info.trade_tick_size),
+                    "equity": float(getattr(account, "equity", None) or getattr(account, "balance", 0)),
+                    "digits": int(getattr(info, "digits", 2)), "volume_min": float(info.volume_min),
+                    "volume_step": float(info.volume_step), "volume_max": float(info.volume_max), "positions": rows}
+        finally:
+            mt5.shutdown()
+
     def close_position_by_ticket(self, store, ticket: int, *, reason: str) -> dict:
         """Close ONE position of this project at market (works with the emergency stop active: it only reduces risk)."""
         mt5, _ = self._connect()

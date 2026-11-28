@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from math import sqrt
 from statistics import NormalDist, mean, stdev
 
-from .autopilot_stats import MIN_SAMPLE, basket_performance, exit_performance, summarize
+from .autopilot_stats import MIN_SAMPLE, basket_performance, exit_performance, grid_performance, summarize
 from .store import ResearchStore
 
 COIN = "random:coin"
@@ -219,7 +219,8 @@ def build_report(store: ResearchStore, *, days: int = 7, now: datetime | None = 
               "health": _health(store, since, until), "costs": _costs(store, since, until, days),
               "instruments": instruments, "skills": skills, "exit_study": exits,
               "exit_study_by_symbol": {s: v for s, v in exits_by_symbol.items() if v["arms"]},
-              "baskets_simulated": basket_performance(store, since=since, until=until), "real": _real(store, since, until)}
+              "baskets_simulated": basket_performance(store, since=since, until=until), "real": _real(store, since, until),
+              "grid": grid_performance(store, since=since, until=until)}
     report["verdicts"] = _verdicts(instruments, skills, exits)
     report["reading_guide"] = ("R = gain ou perte en multiple du stop initial, après écart d'achat-vente. Chaque comparaison est faite "
                                "pair par pair (même consultation). Les intervalles sont élargis pour le nombre de cases comparées ; "
@@ -286,6 +287,15 @@ def render_markdown(report: dict) -> str:
     for arm, b in bs.items():
         lines.append(f"- Panier simulé {b['arm']} : {b['trades']} paniers, {_n(b['usd_mean'])} $ par panier (objectif {b['ended_on']['target']}, "
                      f"stop {b['ended_on']['stop']}, délai {b['ended_on']['timeout']}).")
+    groups = report.get("grid", {}).get("groups", {})
+    if groups:
+        lines += ["", "## Grille (cycles enchaînés)", "", "| Version | Cycles | Gagnants | Résultat net ($) | Moyenne ($) | Pire cycle ($) | Fins |", "|---|---|---|---|---|---|---|"]
+        for name, g in groups.items():
+            label = "réelle" if name == "real" else "hasard" if name == "coin" else f"simulée {name}"
+            lines.append(f"| {label} | {g['cycles']} | {g['wins']} | {_n(g['pnl'])} | {_n(g['mean'])} | {_n(g['worst'])} | "
+                         + ", ".join(f"{k} {v}" for k, v in g["reasons"].items()) + " |")
+        lines.append("")
+        lines.append(report["grid"]["reading_guide"])
     lines += ["", "## Santé du pilote", "",
               f"- Cycles d'analyse : {h['cycles']}, consultations du directeur : {h['consultations']}, appels IA en échec : {h['model_failed']}.",
               f"- Interruptions de plus de 20 minutes : {len(h['interruptions'])} (total environ {h['interruption_minutes']} minutes).",

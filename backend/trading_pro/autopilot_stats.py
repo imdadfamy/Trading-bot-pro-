@@ -198,6 +198,31 @@ def exit_performance(store: ResearchStore, symbol: str | None = None, since: str
                               "Les intervalles sont élargis pour le nombre de variantes comparées ; il faut au moins 30 paires.")}
 
 
+def grid_performance(store: ResearchStore, since: str | None = None, until: str | None = None) -> dict:
+    """Finished grid cycles, real and simulated (one group per simulated variant): a cycle is one gain or one loss, in money."""
+    groups: dict[str, dict] = {}
+    for row in store.grid_cycles(since=since, until=until):
+        key = "real" if row["kind"] == "real" else row["variant"]
+        g = groups.setdefault(key, {"cycles": 0, "wins": 0, "pnl": 0.0, "worst": 0.0, "best": 0.0, "reasons": {}, "by_day": {},
+                                    "positions": 0})
+        g["cycles"] += 1
+        g["wins"] += row["pnl"] > 0
+        g["pnl"] += row["pnl"]
+        g["worst"], g["best"] = min(g["worst"], row["pnl"]), max(g["best"], row["pnl"])
+        g["positions"] += row["positions"]
+        g["reasons"][row["reason"]] = g["reasons"].get(row["reason"], 0) + 1
+        day = row["ended_at"][:10]
+        g["by_day"][day] = round(g["by_day"].get(day, 0.0) + row["pnl"], 2)
+    for g in groups.values():
+        g["pnl"] = round(g["pnl"], 2)
+        g["mean"] = round(g["pnl"] / g["cycles"], 2)
+        g["mean_positions"] = round(g["positions"] / g["cycles"], 2)
+        g["small_sample"] = g["cycles"] < MIN_SAMPLE
+    return {"groups": groups, "reading_guide": ("Un cycle est un gain ou une perte en argent (spread compris). Les simulations tournent sur les "
+                                                 "vraies bougies d'une minute, sans ordre ; « réel » est le compte démo. Peu de cycles ne "
+                                                 "prouvent rien : une grille gagne souvent de petits montants et perd rarement un gros montant.")}
+
+
 def performance(store: ResearchStore, symbol: str | None = None) -> dict:
     resolved, counts = _load(store, symbol)
     # basket and exit-study twins are reported on their own: they must not widen the multiple-comparison corrections
@@ -268,6 +293,7 @@ def performance(store: ResearchStore, symbol: str | None = None) -> dict:
         "by_arm_session": by_arm_session, "by_arm_symbol": by_arm_symbol,
         "skills_vs_plain": skills_vs_plain, "forced_vs_random": forced_vs_random, "ai_director_vs": ai_director_vs,
         "skill_effects": skill_effects, "basket": basket_performance(store, symbol), "exit_study": exit_performance(store, symbol),
+        "grid": grid_performance(store),
         "skills_effect_forced": skills_effect_forced,
         "direction": direction_performance(store),
         "reading_guide": (

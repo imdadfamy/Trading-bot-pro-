@@ -170,7 +170,7 @@ class Service:
             rows.append({**first, "volume": round(sum(r["volume"] or 0 for _, r in members), 4),
                          "entry": round(sum(entries) / len(entries), 5) if entries else None, "profit": running,
                          "seconds_left": min(lefts) if lefts else None, "live": all(bool(p) for p, _ in members),
-                         "basket": {"id": basket_id, "members": len(members), "target_usd": meta.get("target_usd"),
+                         "basket": {"id": basket_id, "members": len(members), "target_usd": meta.get("target_usd"), "grid": bool(meta.get("grid")),
                                     "realised": round(realised, 2), "total": round(realised + (running or 0), 2)}})
         rows.sort(key=lambda r: r["opened_at"])
         profits = [r["profit"] for r in rows if isinstance(r["profit"], (int, float))]

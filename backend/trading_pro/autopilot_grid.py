@@ -1,0 +1,460 @@
+"""The grid engine of the pilot: simulated grids on the real bars, and the real demo grid, driven by the pilot loop.
+
+The rules live in ``grid.py`` and are the same for both. Simulation: every closed one-minute bar is walked through the cycle
+(no order, spread included). Real: the pilot reads the account every ten seconds, adds a position one step further, closes the
+cycle as a whole, and keeps every position protected at the broker by one common emergency stop that is only ever tightened.
+The direction of each cycle comes from the director's analysis (the "forced" variant), asked on demand and rate limited.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+
+from . import grid as G
+from .autopilot import FAILURE_RATIONALES, consensus, get_config, get_mode, timeframe_for, trade_plan
+from .autopilot_features import atr, features, is_synthetic, planned_trade, skill_pack
+from .core import Action
+from .models import Budget, run_model
+from .prompts import build_inputs
+
+ASSUMED_EQUITY = 10000.0  # the simulation's capital when the account has never been read
+MEMBER_MAX_AGE_SECONDS = 36 * 3600
+
+
+def grid_config(config: dict) -> dict:
+    return {**G.DEFAULT_GRID, **(config.get("grid") or {})}
+
+
+def _parse(text: str) -> datetime:
+    return datetime.fromisoformat(text)
+
+
+class GridEngine:
+    def __init__(self, pilot):
+        self.pilot = pilot
+        self.store = pilot.store
+        self._last_sim: dict[str, datetime] = {}
+
+    # ------------------------------------------------------------ small helpers
+    def _get(self, key, default=None):
+        raw = self.store.state_get(key)
+        return json.loads(raw) if raw else default
+
+    def _put(self, key, value) -> None:
+        self.store.state_set(key, json.dumps(value, default=str) if value is not None else "")
+
+    def _equity(self) -> float:
+        account = self._get("autopilot_account") or {}
+        return float(account.get("equity") or account.get("balance") or ASSUMED_EQUITY)
+
+    def _log(self, kind, correlation, payload) -> None:
+        self.store.journal.log(kind, correlation, payload)
+
+    def tick(self) -> None:
+        config = get_config(self.store)
+        grid = grid_config(config)
+        for symbol in grid["symbols"]:
+            try:
+                self._symbol(symbol, config, grid)
+            except Exception as exc:  # noqa: BLE001 - the grid must never stop the pilot
+                self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
+
+    def _symbol(self, symbol, config, grid) -> None:
+        now = self.pilot.clock()
+        sess = G.session(now, grid)
+        if self.pilot.executor is not None and (grid["enabled"] or self._get(f"grid:real:{symbol}")):
+            self._real(symbol, config, grid, sess, now)
+        if grid["simulate"]:
+            last = self._last_sim.get(symbol)
+            if last is None or (now - last).total_seconds() >= 20:
+                self._last_sim[symbol] = now
+                self._sims(symbol, config, grid, now)
+
+    def _halted(self, when, grid, symbol, *, strict: bool) -> str | None:
+        """A scheduled US announcement (gold only): the day it is forbidden, or the minutes before it."""
+        if is_synthetic(symbol):
+            return None
+        calendar = self.pilot.calendar_loader()
+        if calendar is None:
+            return "US announcement calendar missing" if strict else None
+        try:
+            reason = calendar.halt_reason(when, strict=strict)
+        except ValueError:
+            return "US announcement calendar invalid" if strict else None
+        if reason:
+            return reason
+        minutes = grid["announcement_minutes"]
+        if minutes:
+            for event in calendar.upcoming(when, 1):
+                if event.at - when <= timedelta(minutes=minutes):
+                    return f"annonce américaine dans moins de {minutes} minutes"
+        return None
+
+    # ------------------------------------------------------------ the director's direction, on demand
+    def _fresh_direction(self, symbol, grid, now, used_at) -> dict | None:
+        entry = self._get(f"grid:direction:{symbol}")
+        if (entry and entry["action"] in ("BUY", "SELL") and (used_at is None or entry["at"] > used_at)
+                and now - _parse(entry["at"]) <= timedelta(minutes=grid["direction_max_age_minutes"])):
+            return entry
+        return None
+
+    def _ask_director(self, symbol, config, grid, now) -> dict | None:
+        """Run the analysis now when the rate limits allow it, and publish its answer for every grid that waits for one."""
+        recent = [h for h in (self._get(f"grid:analyses:{symbol}") or []) if now - _parse(h) < timedelta(hours=1)]
+        if recent and now - _parse(recent[-1]) < timedelta(minutes=grid["analysis_min_gap_minutes"]):
+            return None
+        if len(recent) >= grid["max_analyses_per_hour"]:
+            return None
+        recent.append(now.isoformat())
+        self._put(f"grid:analyses:{symbol}", recent)
+        result = self._analysis(symbol, config, grid, now)
+        entry = {"at": now.isoformat(), "action": result["action"] if result else "WAIT",
+                 "votes": (result or {}).get("votes", {}), "reason": (result or {}).get("reason", "analysis unavailable")}
+        self._put(f"grid:direction:{symbol}", entry)
+        self._log("autopilot.grid_analysis", symbol, {"action": entry["action"], "votes": entry["votes"], "reason": entry["reason"][:160]})
+        return entry
+
+    def _analysis(self, symbol, config, grid, now) -> dict | None:
+        """The 'forced' variant of the director: the analysts must choose BUY or SELL, and two that agree decide."""
+        pilot = self.pilot
+        setup = pilot.model_setup() if callable(pilot.model_setup) else pilot.model_setup
+        if isinstance(setup, str) or setup is None:
+            return None
+        voters = ["graph", "quant"] + ([] if is_synthetic(symbol) else ["news"])
+        estimate = getattr(setup.provider, "estimate_cost", None)
+        if estimate is None or any(not setup.models.get(a) for a in voters):
+            return None
+        with pilot._lock:
+            candles, _ = pilot.fetch(symbol, timeframe_for(config, symbol), int(config["bars"]))
+        if len(candles) < 40:
+            return None
+        last = candles[-1]
+        cycle_id = str(uuid.uuid4())
+        closes = [c.close for c in candles]
+        headlines = [{"headline": e["headline"], "source": e["source"], "status": e["status"], "relevance": e.get("relevance", "unclassified"),
+                      "published_at": e["published_at"]} for e in self.store.news_as_of(last.closed_at)
+                     if e.get("relevance") in ("medium", "high")][-10:]
+        numeric = features(candles)
+        value = atr(candles)
+        planned = planned_trade({"stop_distance": grid["step_atr"] * value, "reward_multiple": 1.0, "horizon_bars": 1,
+                                 "stop_basis": "grid_step"}, candles, None) if value else None
+        upcoming = []
+        if not is_synthetic(symbol):
+            calendar = pilot.calendar_loader()
+            if calendar is not None:
+                upcoming = [{"kind": e.kind, "at_utc": e.at.isoformat()} for e in calendar.upcoming(last.closed_at, 3)]
+        budget = Budget(setup.budget.daily_usd, setup.budget.experiment_usd, config["max_call_usd"])
+        answers = {}
+        for agent in voters:
+            inputs = build_inputs(agent, cycle_id=cycle_id, symbol=symbol, observed_at=last.closed_at, closed_prices=closes,
+                                  headlines=headlines)
+            inputs["forced_direction"] = True
+            inputs["features"] = numeric
+            if planned:
+                inputs["planned_trade"] = planned
+            if agent == "news":
+                inputs["scheduled_us_announcements"] = upcoming
+            pack = skill_pack(agent, symbol, cycle_id, size=int(config["skill_pack_size"]),
+                              **({"root": pilot.skills_root} if pilot.skills_root else {}))
+            if pack["text"]:
+                family = ("Instrument family: Deriv synthetic index (simulated, 24/7, no news channel)." if is_synthetic(symbol)
+                          else "Instrument family: gold against the US dollar (XAUUSD).")
+                inputs["method_notes"] = family + "\n\n" + pack["text"]
+            report = run_model(self.store, setup.provider, agent=agent, model=setup.models[agent], snapshot=inputs, budget=budget,
+                               projected_cost_usd=estimate(agent, inputs))
+            if report.rationale not in FAILURE_RATIONALES:
+                answers[agent] = report.action
+        if len(answers) < 2:
+            return {"action": "WAIT", "votes": {a: v.value for a, v in answers.items()}, "reason": "fewer than two answering analysts"}
+        action, reason = consensus(answers)
+        return {"action": action.value, "votes": {a: v.value for a, v in answers.items()}, "reason": reason}
+
+    # ------------------------------------------------------------ simulation: one state machine per variant, one bar at a time
+    @staticmethod
+    def variants(grid: dict) -> list[tuple[str, float, bool]]:
+        out = [(f"x{grid['step_atr']:g}", grid["step_atr"], False)]
+        for step in grid["sim_steps"]:
+            if f"x{step:g}" not in [name for name, _, _ in out]:
+                out.append((f"x{step:g}", step, False))
+        if grid["sim_coin"]:
+            out.append(("coin", grid["step_atr"], True))
+        return out
+
+    def _sims(self, symbol, config, grid, now) -> None:
+        per_unit = grid["value_per_unit"].get(symbol)
+        if not per_unit:
+            return
+        try:
+            with self.pilot._lock:
+                bars, _ = self.pilot.fetch(symbol, "M1", 120)
+                slow, _ = self.pilot.fetch(symbol, timeframe_for(config, symbol), 60)
+        except Exception as exc:  # noqa: BLE001
+            if "No live tick" in str(exc):  # a closed market is not an error
+                return
+            raise
+        value = atr(slow)
+        if not bars or not value:
+            return
+        for name, step_atr, coin in self.variants(grid):
+            self._sim_variant(symbol, config, grid, name, step_atr, coin, bars, value, per_unit, now)
+
+    def _sim_variant(self, symbol, config, grid, name, step_atr, coin, bars, value, per_unit, now) -> None:
+        key = f"grid:sim:{symbol}:{name}"
+        state = self._get(key) or {"cycle": None, "last_bar": None, "used_at": None, "day": None}
+        fresh = [b for b in bars if state["last_bar"] is None or b.closed_at.isoformat() > state["last_bar"]]
+        if state["last_bar"] is None:
+            fresh = fresh[-1:]  # a simulation starts from the latest bar, never from the past
+        if not fresh:
+            return
+        if state["cycle"] and state["last_bar"] and fresh[0].closed_at - _parse(state["last_bar"]) > timedelta(minutes=5):
+            self._log("autopilot.grid_sim_gap", f"{symbol}:{name}", {"since": state["last_bar"]})
+            state["cycle"] = None  # bars were missed (pilot stopped): the cycle cannot be followed honestly
+        equity = self._equity()
+        for bar in fresh:
+            sess = G.session(bar.closed_at, grid)
+            state["day"] = G.day_state(state["day"], sess["date"], equity)
+            halted = bool(self._halted(bar.closed_at, grid, symbol, strict=False))
+            spread = max(bar.ask - bar.bid, 0.0)
+            day_done = G.day_finished(state["day"], grid)
+            if state["cycle"]:
+                cycle = state["cycle"]
+                decision = G.decide(cycle, grid, bid=bar.bid, ask=bar.ask, per_unit=per_unit, equity=equity,
+                                    allow_new=sess["allow_new"] and not day_done, hold_ok=sess["hold_ok"], halted=halted,
+                                    low_bid=bar.low, low_ask=bar.low + spread, high_bid=bar.high, high_ask=bar.high + spread)
+                cycle["entries"] = [list(e) for e in cycle["entries"]] + [list(a) for a in decision["adds"]]
+                if decision["close"]:
+                    self._finish_sim(symbol, name, state, cycle, decision, bar.closed_at)
+            elif sess["allow_new"] and not halted and not day_done:
+                side = self._sim_direction(symbol, config, grid, state, bar, coin, last=bar is fresh[-1], now=now)
+                if side:
+                    price = bar.ask if side == "BUY" else bar.bid
+                    state["cycle"] = G.new_cycle(side, step_atr * value, G.lot_for(state["day"]["equity0"], grid),
+                                                 state["day"]["equity0"], price, bar.closed_at, id=str(uuid.uuid4()), variant=name)
+            state["last_bar"] = bar.closed_at.isoformat()
+        self._put(key, state)
+
+    def _sim_direction(self, symbol, config, grid, state, bar, coin, *, last, now) -> str | None:
+        if coin:
+            return "BUY" if int(sha256(f"{symbol}:{bar.closed_at.isoformat()}".encode()).hexdigest(), 16) % 2 else "SELL"
+        entry = self._fresh_direction(symbol, grid, bar.closed_at, state["used_at"])
+        if entry is None and last:
+            self._ask_director(symbol, config, grid, now)
+            entry = self._fresh_direction(symbol, grid, bar.closed_at, state["used_at"])
+        if entry is None:
+            return None
+        state["used_at"] = entry["at"]
+        return entry["action"]
+
+    def _finish_sim(self, symbol, name, state, cycle, decision, ended) -> None:
+        pnl = decision["total"]
+        self.store.record_grid_cycle(cycle_id=cycle["id"], kind="sim", variant=name, symbol=symbol, started_at=cycle["started_at"],
+                                     ended_at=ended.isoformat(), side=cycle["side"], positions=len(cycle["entries"]), step=cycle["step"],
+                                     lot=cycle["lot"], equity0=cycle["equity0"], pnl=pnl, reason=decision["close"])
+        day = state["day"]
+        day["realised"] += pnl
+        day["cycles"] += 1
+        day["done"] = G.day_finished(day, grid_config(get_config(self.store)))
+        state["cycle"] = None
+
+    # ------------------------------------------------------------ the real demo grid
+    def _real(self, symbol, config, grid, sess, now) -> None:
+        pilot, store = self.pilot, self.store
+        key = f"grid:real:{symbol}"
+        state = self._get(key)
+        mode_ok = get_mode(store) == "demo_auto" and grid["enabled"]
+        if state is None and not (mode_ok and sess["allow_new"]):
+            return
+        if state is not None and state.get("retry_at") and now.isoformat() < state["retry_at"]:
+            return
+        try:
+            with pilot._lock:
+                view = pilot.executor.grid_view(symbol, pilot.offset_hours)
+        except Exception:  # noqa: BLE001 - market closed or terminal unavailable: look again next time
+            return
+        equity, per_unit = view["equity"], view["vpu"]
+        day = G.day_state(self._get(f"grid:day:real:{symbol}"), sess["date"], equity)
+        halt = self._halted(now, grid, symbol, strict=True)
+        if state is not None:
+            self._follow_real(symbol, config, grid, sess, now, state, view, day, halt, mode_ok)
+        elif not store.killed() and not halt and G.day_finished(day, grid) is None:
+            self._start_real(symbol, config, grid, now, view, day)
+        self._put(f"grid:day:real:{symbol}", day)
+
+    def _members(self, state, view):
+        mine = {o["position_ticket"] for o in self.store.open_orders() if o.get("basket_id") == state["id"]}
+        return [p for p in view["positions"] if p["ticket"] in mine], mine
+
+    def _follow_real(self, symbol, config, grid, sess, now, state, view, day, halt, mode_ok) -> None:
+        store, pilot = self.store, self.pilot
+        live, booked = self._members(state, view)
+        if not live:
+            if booked:  # closed at the broker but not booked yet: book them now, then finish
+                pilot.reconcile_orders()
+                _, booked = self._members(state, view)
+            if not booked:
+                self._finish_real(symbol, grid, state, day, now)
+            return
+        entries = [(p["price_open"], p["volume"]) for p in sorted(live, key=lambda p: p["time"])]
+        cycle = {"side": state["side"], "step": state["step"], "lot": state["lot"], "equity0": state["equity0"], "entries": entries}
+        floating_now = round(sum(p["profit"] for p in live), 2)
+        day_stop = G.day_finished(day, grid, floating_now) == "perte du jour"
+        allow_new = mode_ok and sess["allow_new"] and not store.killed() and G.day_finished(day, grid, floating_now) is None
+        decision = G.decide(cycle, grid, bid=view["bid"], ask=view["ask"], per_unit=view["vpu"], equity=view["equity"],
+                            allow_new=allow_new, hold_ok=sess["hold_ok"], halted=bool(halt), max_adds=1)
+        reason = decision["close"]
+        if reason == "objectif du cycle" and floating_now < G.min_gain_money(grid, state["equity0"]):
+            reason = None  # the real result, with commission and swap, is below the minimum
+        if reason is None and floating_now <= -grid["stop_global_pct"] * state["equity0"]:
+            reason = "stop global"
+        if reason is None and day_stop:
+            reason = "perte du jour"
+        if reason:
+            self._close_real(symbol, state, live, reason, floating_now)
+            if not any(o.get("basket_id") == state["id"] for o in store.open_orders()):  # booked at once: the cycle is over
+                self._finish_real(symbol, grid, state, day, now)
+        elif decision["adds"] and allow_new:
+            self._add_real(symbol, config, grid, now, state, view, live, halt)
+
+    def _start_real(self, symbol, config, grid, now, view, day) -> None:
+        store, pilot = self.store, self.pilot
+        mode_ok = get_mode(store) == "demo_auto" and grid["enabled"]
+        sess = G.session(now, grid)
+        if not (mode_ok and sess["allow_new"]) or any(o["symbol"] == symbol for o in store.open_orders()):
+            return  # an order of the single-position system is still open on this instrument: wait for it
+        backoff = self._get(f"grid:backoff:{symbol}")
+        if backoff and now.isoformat() < backoff:
+            return
+        used_key = f"grid:used:real:{symbol}"
+        entry = self._fresh_direction(symbol, grid, now, self._get(used_key))
+        if entry is None:
+            self._ask_director(symbol, config, grid, now)
+            entry = self._fresh_direction(symbol, grid, now, self._get(used_key))
+        if entry is None:
+            return
+        with pilot._lock:
+            slow, _ = pilot.fetch(symbol, timeframe_for(config, symbol), 60)
+        value = atr(slow)
+        if not value:
+            return
+        lot = max(G.lot_for(view["equity"], grid), view["volume_min"])
+        step_size = view["volume_step"] or 0.01
+        lot = round(round(lot / step_size) * step_size, 2)
+        cycle_id = str(uuid.uuid4())
+        state = {"id": cycle_id, "symbol": symbol, "side": entry["action"], "step": round(grid["step_atr"] * value, 5), "lot": lot,
+                 "equity0": view["equity"], "started_at": now.isoformat(), "sent": 0, "closing": None, "retry_at": None,
+                 "direction": {"at": entry["at"], "votes": entry["votes"]}}
+        self._put(f"grid:real:{symbol}", state)
+        store.state_set(f"basket:{cycle_id}", json.dumps({"symbol": symbol, "grid": True, "side": state["side"],
+                                                          "positions": grid["positions"], "at": now.isoformat()}))
+        self._put(used_key, entry["at"])
+        if not self._send_member(symbol, config, grid, now, state, view, [], None):
+            if state["sent"] == 0:
+                self._put(f"grid:real:{symbol}", None)  # nothing opened: the cycle never existed
+                self._put(f"grid:backoff:{symbol}", (now + timedelta(seconds=60)).isoformat())
+            return
+        self._log("autopilot.grid_started", cycle_id, {"symbol": symbol, "side": state["side"], "step": state["step"], "lot": lot,
+                                                       "votes": entry["votes"]})
+
+    def _add_real(self, symbol, config, grid, now, state, view, live, halt) -> None:
+        if self._send_member(symbol, config, grid, now, state, view, live, halt):
+            self._log("autopilot.grid_added", state["id"], {"symbol": symbol, "positions": state["sent"]})
+
+    def _send_member(self, symbol, config, grid, now, state, view, live, halt) -> bool:
+        """Open the next position of the cycle with the cycle's own limits, then tighten every position's emergency stop."""
+        pilot, store = self.pilot, self.store
+        side = state["side"]
+        price = view["ask"] if side == "BUY" else view["bid"]
+        entries = [(p["price_open"], p["volume"]) for p in live] + [(price, state["lot"])]
+        stop_money = grid["stop_global_pct"] * state["equity0"]
+        distance = abs(price - G.emergency_stop(side, entries, view["vpu"], stop_money))
+        plan = {"stop_distance": distance, "reward_multiple": 20.0, "horizon_bars": 1, "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
+        limits = pilot.limits_provider()
+        limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"], max_open_risk=grid["stop_global_pct"] + limits.max_open_risk)
+        member = str(uuid.uuid5(uuid.UUID(state["id"]), f"grid-{state['sent']}"))
+        basket = {"id": state["id"], "n": grid["positions"], "tickets": [p["ticket"] for p in live], "member_lot": state["lot"]}
+        with pilot._lock:
+            report = pilot.executor.send(store, decision_id=member, symbol=symbol, side=side, arm="grid:director", plan=plan,
+                                         limits=limits, risk=pilot.risk_provider(), ai_spend=store.costs()["total_usd"],
+                                         offset_hours=pilot.offset_hours, now=now, halt=halt, rationale=f"grid cycle, position {state['sent'] + 1}",
+                                         basket=basket)
+        if report.get("state") != "open":
+            state["retry_at"] = (now + timedelta(seconds=30)).isoformat()
+            self._put(f"grid:real:{symbol}", state)
+            self._log("autopilot.grid_refused", state["id"], {"symbol": symbol, "code": report.get("code") or report.get("state"),
+                                                              "positions": state["sent"]})
+            return False
+        state["sent"] += 1
+        state["retry_at"] = None
+        self._put(f"grid:real:{symbol}", state)
+        self._tighten(symbol, state, grid)
+        return True
+
+    def _tighten(self, symbol, state, grid) -> None:
+        """One common emergency stop for every position, from the real fills: it can only come closer."""
+        pilot = self.pilot
+        try:
+            with pilot._lock:
+                view = pilot.executor.grid_view(symbol, pilot.offset_hours)
+            live, _ = self._members(state, view)
+            if not live:
+                return
+            stop = G.emergency_stop(state["side"], [(p["price_open"], p["volume"]) for p in live], view["vpu"],
+                                    grid["stop_global_pct"] * state["equity0"])
+            moves = [{"ticket": p["ticket"], "symbol": symbol, "side": state["side"], "new_sl": round(stop, view["digits"]), "peak_r": None}
+                     for p in live]
+            with pilot._lock:
+                pilot.executor.move_stops(self.store, moves)
+        except Exception as exc:  # noqa: BLE001 - the positions keep the stop they were opened with
+            self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
+
+    def _close_real(self, symbol, state, live, reason, floating_now) -> None:
+        pilot = self.pilot
+        with pilot._lock:
+            result = pilot.executor.close_tickets(self.store, [p["ticket"] for p in live], reason=f"grid {reason}")
+        state["closing"] = reason
+        self._put(f"grid:real:{symbol}", state)
+        self._log("autopilot.grid_close", state["id"], {"symbol": symbol, "reason": reason, "positions": len(live),
+                                                        "floating": floating_now, "result": result.get("status")})
+        pilot.reconcile_orders()  # books the closed positions with their results right away
+
+    def _finish_real(self, symbol, grid, state, day, now) -> None:
+        pnl = self.store.basket_realised(state["id"])
+        reason = state.get("closing") or "stop du courtier"
+        self.store.record_grid_cycle(cycle_id=state["id"], kind="real", variant="real", symbol=symbol, started_at=state["started_at"],
+                                     ended_at=now.isoformat(), side=state["side"], positions=state["sent"], step=state["step"],
+                                     lot=state["lot"], equity0=state["equity0"], pnl=pnl, reason=reason,
+                                     detail={"direction": state.get("direction")})
+        day["realised"] += pnl
+        day["cycles"] += 1
+        day["done"] = G.day_finished(day, grid)
+        self._put(f"grid:real:{symbol}", None)
+        self._log("autopilot.grid_cycle_closed", state["id"], {"symbol": symbol, "pnl": round(pnl, 2), "reason": reason,
+                                                               "positions": state["sent"], "day_realised": round(day["realised"], 2)})
+        if day["done"]:
+            self._log("autopilot.grid_day_done", symbol, {"reason": day["done"], "realised": round(day["realised"], 2),
+                                                          "cycles": day["cycles"]})
+
+
+def grid_status(store, config: dict) -> dict:
+    """What the interface shows about the grid: settings that matter, the real cycle, today's record, the simulated grids."""
+    grid = grid_config(config)
+    out = {"enabled": grid["enabled"], "simulate": grid["simulate"], "symbols": grid["symbols"], "real": {}, "day": {}, "sim": {}}
+    for symbol in grid["symbols"]:
+        raw = store.state_get(f"grid:real:{symbol}")
+        if raw:
+            state = json.loads(raw)
+            out["real"][symbol] = {k: state.get(k) for k in ("id", "side", "step", "lot", "started_at", "sent", "closing", "direction")}
+        day = store.state_get(f"grid:day:real:{symbol}")
+        if day:
+            out["day"][symbol] = json.loads(day)
+        for name, _, _ in GridEngine.variants(grid):
+            sim = store.state_get(f"grid:sim:{symbol}:{name}")
+            if sim:
+                state = json.loads(sim)
+                cycle = state.get("cycle")
+                out["sim"].setdefault(symbol, {})[name] = {"open": bool(cycle), "positions": len(cycle["entries"]) if cycle else 0,
+                                                           "day": state.get("day")}
+    return out

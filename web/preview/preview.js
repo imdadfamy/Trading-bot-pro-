@@ -76,6 +76,7 @@ function labeled(container, values) { const section=node("div","stats"); for (co
 function friendly(error) {
   const text = String(error && error.message ? error.message : error);
   if (text.includes("Operator authentication")) return "Clé opérateur manquante ou incorrecte : copie-la depuis la fenêtre noire ouverte par Lancer-Application.bat (elle change à chaque lancement) et colle-la dans le champ « Clé opérateur ».";
+  if (text.startsWith("grid")) return "Réglage de la grille refusé : chaque nombre doit rester dans ses limites (positions de 2 à 10, pas de 0,3 à 10 × ATR, pertes entre 1 et 100 %, heures au format 09:00, fermeture au gain avec au plus autant de positions que la grille).";
   if (text.startsWith("exit_management")) return "Gestion de la sortie refusée : chaque nombre doit rester dans ses limites (point d'entrée de 0,1 à 10, début du stop suiveur de 0,1 à 10, distance de 0,1 à 5, pas minimal de 0 à 1), le stop suiveur a besoin de son début ET de sa distance.";
   if (text.startsWith("instrument_exit")) return "Objectif ou délai par instrument refusé : objectif de 0,5 à 10 fois le stop, délai de 4 à 500 bougies.";
   if (text.startsWith("exit_study.rules")) return "Règles de sortie de l'étude refusées : 6 au plus, chacune avec un nom unique en minuscules et un point d'entrée ou un stop suiveur complet.";
@@ -364,6 +365,15 @@ function performanceCards(perf) {
     });
     out.push(exitCard);
   }
+  const gridGroups = Object.entries(((perf.grid || {}).groups) || {});
+  if (gridGroups.length) {
+    const gridCard = card("Grille : cycles enchaînés, réels et simulés");
+    append(gridCard, info(perf.grid.reading_guide));
+    gridGroups.forEach(([name, g]) => append(gridCard, row([name === "real" ? "Grille réelle (compte démo)" : name === "coin" ? "Simulation, direction au hasard" : `Simulation, pas de ${name.slice(1)} × ATR`,
+      `${g.cycles} cycle${g.cycles > 1 ? "s" : ""} · ${g.wins} gagnant${g.wins > 1 ? "s" : ""} · résultat net ${signed(g.pnl)} $ · moyenne ${signed(g.mean)} $ · meilleur ${signed(g.best)} $ · pire ${signed(g.worst)} $ · ${g.mean_positions} positions en moyenne · fins : ${Object.entries(g.reasons).map(([k, v]) => `${k} ${v}`).join(", ")}`,
+      g.small_sample ? "TROP PEU DE DONNÉES" : g.pnl > 0 ? "GAIN" : "PERTE"])));
+    out.push(gridCard);
+  }
   const basketArms = Object.entries((perf.basket || {}).arms || {});
   if (basketArms.length) {
     const basketCard = card("Panier en simulation contre position seule");
@@ -449,10 +459,10 @@ function positionsCard(data) {
   append(head, left, close); append(panel, head);
   list.forEach(p => {
     const item = node("div", "posn");
-    const who = node("div", "who"); append(who, node("strong", "", p.symbol), node("span", `chip ${p.side === "BUY" ? "buy" : "sell"}`, `${ACT_SHORT[p.side] || p.side} · ${value(p.volume)} lot${p.basket ? ` · panier de ${p.basket.members}` : ""}`));
+    const who = node("div", "who"); append(who, node("strong", "", p.symbol), node("span", `chip ${p.side === "BUY" ? "buy" : "sell"}`, `${ACT_SHORT[p.side] || p.side} · ${value(p.volume)} lot${p.basket ? ` · ${p.basket.grid ? "grille" : "panier"} de ${p.basket.members}` : ""}`));
     const first = node("div"); append(first, who, node("small", "", `${armName(p.arm)} · ouverte ${when(p.opened_at)}`));
     const price = node("div"); append(price, node("div", "big", typeof p.price_current === "number" ? num(p.price_current) : "—"), node("small", "", `entrée ${num(p.entry)}${p.live ? "" : " · cours en attente"}`));
-    const gain = node("div"); append(gain, node("div", `big ${tone(p.profit)}`, typeof p.profit === "number" ? `${signed(p.profit)} $` : "—"), node("small", "", p.basket ? `panier : ${signed(p.basket.total)} $ sur +${num(p.basket.target_usd)} $ visés${p.basket.realised ? ` (dont ${signed(p.basket.realised)} $ déjà encaissés)` : ""}` : "résultat en cours"));
+    const gain = node("div"); append(gain, node("div", `big ${tone(p.profit)}`, typeof p.profit === "number" ? `${signed(p.profit)} $` : "—"), node("small", "", p.basket ? (p.basket.grid ? `grille : ${signed(p.basket.total)} $ pour l'ensemble des positions` : `panier : ${signed(p.basket.total)} $ sur +${num(p.basket.target_usd)} $ visés${p.basket.realised ? ` (dont ${signed(p.basket.realised)} $ déjà encaissés)` : ""}`) : "résultat en cours"));
     const levels = node("div"); append(levels, node("div", "levels", `stop ${num(p.stop_loss)} · objectif ${num(p.take_profit)}`),
       node("small", "", p.seconds_left === null || p.seconds_left === undefined ? "pas de délai de fermeture" : (p.seconds_left < 0 ? `délai dépassé de ${duration(-p.seconds_left)} : fermeture au prochain contrôle` : `fermeture automatique dans ${duration(p.seconds_left)}`)));
     if (typeof p.seconds_left === "number" && p.max_age_seconds) { const bar = node("div", "left"), fill = node("i"); setStyle(fill, { width: Math.max(0, Math.min(100, 100 - p.seconds_left / p.max_age_seconds * 100)) + "%" }); bar.appendChild(fill); levels.appendChild(bar); }
@@ -672,6 +682,30 @@ function settingsPage() {
     append(basketBox,node("div","label","Instruments du panier"),basketPick,basketFlags,basketNums,
       node("div","label","Risque du panier (réglage à part, vide = comme le réglage général de risque)"),basketRisk);
     append(group,basketBox);
+    // the grid: its own settings, apart from every other method
+    const gd=cfg.grid||{};const gridBox=node("div","symbol-checks basket-box");
+    append(gridBox,node("div","label","Grille (or) : cycles de positions enchaînés, fermés ensemble"),
+      node("small","","Le directeur choisit le sens. Une première position est ouverte, puis une de plus chaque fois que le prix s'éloigne d'un pas (jusqu'au nombre choisi). Quand toutes sont ouvertes et que le total est en gain, tout est fermé et un nouveau cycle repart aussitôt, dans la fenêtre horaire (heure de Paris). Chaque position est protégée chez le courtier par un stop d'urgence commun, resserré à chaque ajout. Réglages à part de toutes les autres méthodes. Quand la grille réelle travaille un instrument, l'ordre simple n'y part plus. Compte démo uniquement."));
+    const gridPick=node("div","pick");const gridOn=new Set(gd.symbols||[]);
+    const gridChecks=known.map(name=>{const l=node("label","check");const c=node("input");c.type="checkbox";c.checked=gridOn.has(name);c.dataset.symbol=name;append(l,c,node("span","",name));append(gridPick,l);return c;});
+    const [gSimLabel,gSim]=checkLabel("Grille simulée : aucun ordre, comparée sur la page Agents IA (pas, hasard)",gd.simulate!==false);
+    const [gRealLabel,gReal]=checkLabel("Grille RÉELLE sur le compte démo : remplace l'ordre simple sur les instruments cochés",!!gd.enabled);
+    const gridFlags=node("div","pick");append(gridFlags,gSimLabel,gRealLabel);
+    const gridDefs=[["positions","Nombre de positions (2 à 10)","number"],["step_atr","Pas entre les positions (× la volatilité ATR)","number"],
+      ["close_min_positions","Fermer au gain seulement quand ce nombre de positions est ouvert (le même que ci-dessus = grille pleine)","number"],
+      ["min_gain_pct","Gain minimal pour fermer un cycle (% du capital, vide = aucun)","pct"],["min_gain_usd","… ou en dollars (le plus grand des deux compte)","number"],
+      ["day_target_pct","Objectif du jour (% du capital, vide = aucun)","pct"],["day_target_usd","… ou en dollars (le premier atteint arrête la grille pour la journée)","number"],
+      ["max_day_loss_pct","Perte maximale du jour (% du capital)","pct"],["stop_global_pct","Stop global d'un cycle (% du capital) : tout est fermé, et c'est aussi le stop d'urgence chez le courtier","pct"],
+      ["window_start","Début de fenêtre (heure de Paris, ex. 01:00)","text"],["window_end","Fin de fenêtre : plus de nouvelle position ni de nouveau cycle (ex. 09:00)","text"],["hard_close","Fermeture forcée d'un cycle encore ouvert (ex. 13:00)","text"],
+      ["announcement_minutes","Minutes avant une annonce américaine pour tout fermer","number"],
+      ["lot_base","Lot de base par position","number"],["lot_base_capital","Capital correspondant au lot de base","number"],["lot_per_capital","Lot ajouté par tranche de capital","number"],["lot_capital_step","Taille d'une tranche de capital","number"],
+      ["lot_max","Lot maximal par position","number"],["lot_multiplier","Multiplicateur de lot (1 = la table du plan, 2 = deux fois plus de risque)","number"],["fixed_lot","Lot fixe par position (vide = selon le capital)","number"],
+      ["analysis_min_gap_minutes","Minutes minimum entre deux analyses du directeur","number"],["max_analyses_per_hour","Analyses au plus par heure (limite le coût de l'IA)","number"],["direction_max_age_minutes","Âge maximal d'une direction avant d'en redemander une (minutes)","number"],
+      ["sim_steps","Pas simulés en plus du pas principal (× ATR, séparés par des virgules)","text"]];
+    const gridFields={};const gridForm=node("div","form-group");
+    gridDefs.forEach(([key,label,kind])=>{const current=kind==="pct"?pctNow(gd[key]):(Array.isArray(gd[key])?gd[key].join(", "):gd[key]);
+      const [box,input]=formLabel(label,kind==="text"?"text":"number",current==null?"":current);if(kind!=="text")input.step="any";gridFields[key]={input,kind};append(gridForm,box);});
+    append(gridBox,node("div","label","Instruments de la grille"),gridPick,gridFlags,gridForm);append(group,gridBox);
     // risk or lot per instrument, for the single order and for the basket (empty = the general / basket setting)
     const instBox=node("div","symbol-checks basket-box");
     append(instBox,node("div","label","Risque ou lot par instrument"),
@@ -720,6 +754,16 @@ function settingsPage() {
       patch.basket={symbols:basketChecks.filter(c=>c.checked).map(c=>c.dataset.symbol),positions:Number(posInput.value),target_usd:Number(tgtInput.value),simulate:simBox.checked,enabled:realBox.checked,
         risk_per_trade:pct(bRisk),max_open_risk:pct(bCap),fixed_lot:plain(bLot),max_spread:plain(bSpread),per_symbol:{}};
       patch.model_variants=fields.model_variants.value.split(",").map(s=>s.trim()).filter(Boolean);
+      patch.grid={enabled:gReal.checked,simulate:gSim.checked,symbols:gridChecks.filter(c=>c.checked).map(c=>c.dataset.symbol)};
+      const nullable=["min_gain_pct","min_gain_usd","day_target_pct","day_target_usd","fixed_lot"];
+      for(const [key,f] of Object.entries(gridFields)){const raw=f.input.value.trim();
+        if(f.kind==="text")patch.grid[key]=key==="sim_steps"?raw.split(",").map(s=>s.trim()).filter(Boolean).map(Number):raw;
+        else if(raw===""){if(nullable.includes(key))patch.grid[key]=null;}
+        else patch.grid[key]=f.kind==="pct"?Number(raw)/100:Number(raw);}
+      if(patch.grid.enabled&&!gd.enabled){
+        if(!patch.grid.symbols.length){pilotNote.textContent="Coche au moins un instrument pour la grille réelle.";return;}
+        if(typeof confirm==="function"&&!confirm(`Activer la grille RÉELLE (compte démo) sur ${patch.grid.symbols.join(", ")} ? Jusqu'à ${patch.grid.positions} positions par cycle, des cycles enchaînés dans la fenêtre ${patch.grid.window_start}-${patch.grid.window_end} (heure de Paris), perte du jour jusqu'à ${Math.round(patch.grid.max_day_loss_pct*100)} % du capital. Les ordres automatiques doivent aussi être activés.`))return;
+      }
       const tradedPicked=tradeChecks.filter(c=>c.checked).map(c=>c.dataset.symbol);const analysedPicked=new Set(patch.symbols);
       patch.traded_symbols=(tradedPicked.length===analysedPicked.size&&tradedPicked.every(s=>analysedPicked.has(s)))?null:tradedPicked;
       const list=i=>i.value.split(",").map(s=>s.trim()).filter(Boolean);

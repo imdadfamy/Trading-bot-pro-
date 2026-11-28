@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from .autopilot_features import atr, features, has_family_word, is_synthetic, planned_trade, skill_pack, spike_stats
 from .exit_rules import clean_rules, gain_r, rules_for, rules_ok, tightened_stop
+from .grid import DEFAULT_GRID, grid_error
 from .agents import graph_agent
 from .backtest import BacktestConfig, sma_signal
 from .core import Action, Limits, Report, Snapshot, utcnow
@@ -86,6 +87,10 @@ DEFAULT_CONFIG = {
                         "per_symbol": {}},
     # Target and delay of one instrument (anything left out follows reward_multiple and horizon_bars): reward_multiple, horizon_bars.
     "instrument_exit": {},
+    # The grid (its own settings, apart from every other method): up to N positions in the direction chosen by the director, one more
+    # each time the price moves one step against the last entry, all closed together at a gain, a new cycle at once, inside a time
+    # window. On the instruments listed here (and only when "enabled"), it replaces the single order. See grid.py.
+    "grid": DEFAULT_GRID,
 }
 EXIT_PREFIX = "exit:"
 BASKET_LIMITS = {"risk_per_trade": (0.0005, 0.10), "max_open_risk": (0.0005, 0.25), "fixed_lot": (0.0001, 100000),
@@ -138,6 +143,7 @@ def get_config(store: ResearchStore) -> dict:
     config["basket"] = {**DEFAULT_CONFIG["basket"], **(config.get("basket") or {})}  # settings added later get their default
     config["exit_study"] = {**DEFAULT_CONFIG["exit_study"], **(config.get("exit_study") or {})}
     config["exit_management"] = {**DEFAULT_CONFIG["exit_management"], **(config.get("exit_management") or {})}
+    config["grid"] = {**DEFAULT_GRID, **(config.get("grid") or {})}
     return config
 
 
@@ -254,6 +260,13 @@ def set_config(store: ResearchStore, patch: dict, *, author: str) -> dict:
                 raise ValueError("exit_management must hold enabled (true/false), breakeven_at_r, trail_start_r with trail_distance_r, "
                                  "min_step_r and per_symbol, each number inside its limits")
             item = {**config.get("exit_management", DEFAULT_CONFIG["exit_management"]), **item}
+        elif key == "grid":
+            problem = grid_error(item)
+            if problem:
+                raise ValueError(problem)
+            item = {**config.get("grid", DEFAULT_GRID), **item}
+            if item["close_min_positions"] > item["positions"]:
+                raise ValueError("grid.close_min_positions cannot exceed grid.positions")
         elif key == "instrument_exit":
             if (not isinstance(item, dict) or len(item) > 24
                     or any(not isinstance(s, str) or not 1 <= len(s) <= 60 or not isinstance(v, dict) or set(v) - {"reward_multiple", "horizon_bars"}
@@ -739,6 +752,10 @@ class Autopilot:
     # -- automatic demo orders
     def _execute_arms(self, symbol, cycle_id, plan, step, config, summary, now) -> None:
         """Send the decision of the first execution arm that opened a BUY/SELL this cycle. One order per symbol."""
+        grid = config.get("grid") or {}
+        if grid.get("enabled") and symbol in grid.get("symbols", []):
+            summary["orders"] = {"all": "grid"}  # the real grid works this instrument: no single order beside it
+            return
         traded = config.get("traded_symbols")
         if traded is not None and symbol not in traded:
             summary["orders"] = {"all": "analysed only"}  # analysed and simulated here, no real order on this instrument
@@ -824,6 +841,13 @@ class Autopilot:
             if result.get("status") == "sent":
                 closed.append(basket_id)
         return closed
+
+    def grid_engine(self):
+        """The grid engine, created on first use (kept out of the import chain of this module)."""
+        if getattr(self, "_grid", None) is None:
+            from .autopilot_grid import GridEngine
+            self._grid = GridEngine(self)
+        return self._grid
 
     def manage_exits(self, positions) -> list[dict]:
         """Apply the management rules to the open REAL positions (break-even and trailing stop). Only ever tightens a stop.
@@ -1119,7 +1143,9 @@ def status(store: ResearchStore, now: datetime | None = None) -> dict:
                         "opened_at": members[0]["opened_at"]})
     # every instrument the pilot knows, analysed or not, so a ticked-off one can still be ticked back on
     known = list(dict.fromkeys([*DEFAULT_CONFIG["symbols"], *config["symbols"]]))
+    from .autopilot_grid import grid_status
     return {"mode": mode, "active": mode != "off", "config": config, "known_symbols": known, "baskets": baskets,
+            "grid": grid_status(store, config),
             "alive": age is not None and age < 120, "heartbeat_age_seconds": age,
             "cycles": beat.get("cycles", 0), "errors": beat.get("errors", 0), "last_error": beat.get("last_error"),
             "last_cycle": beat.get("last_cycle", {}), "symbol_status": beat.get("symbol_status", {}),
@@ -1195,6 +1221,10 @@ class AutopilotRunner:
             self.autopilot.manage_exits(positions)
         except Exception as exc:  # noqa: BLE001
             store.journal.log("autopilot.error", "positions", {"error": type(exc).__name__, "message": str(exc)[:200]})
+        try:
+            self.autopilot.grid_engine().tick()  # simulated grids and, when switched on, the real demo grid
+        except Exception as exc:  # noqa: BLE001
+            store.journal.log("autopilot.error", "grid", {"error": type(exc).__name__, "message": str(exc)[:200]})
         if self.autopilot.executor is not None and (self._last_reconcile is None
                                                     or (now - self._last_reconcile).total_seconds() >= 60):
             self._last_reconcile = now
