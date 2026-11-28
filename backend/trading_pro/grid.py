@@ -168,6 +168,20 @@ def floating(side: str, entries: list[tuple[float, float]], bid: float, ask: flo
     return sum(lot * per_unit * (price - ask) for price, lot in entries)
 
 
+SAFE_SHARE = 0.5  # a broker-side stop or target never goes further than this share of the price (it could reach zero)
+
+
+def safe_distance(price: float, distance: float) -> float:
+    """The emergency stop distance, kept inside the price: with a small lot on a low-priced instrument the global stop would lie
+    below zero, which a broker refuses. A closer stop only exits earlier (a smaller loss), never later."""
+    return min(distance, SAFE_SHARE * price)
+
+
+def far_reward(price: float, distance: float) -> float:
+    """The multiple of the stop distance for the far target that is never meant to be reached, kept above zero for a SELL."""
+    return max(min(20.0, 0.4 * price / distance), 0.1) if distance > 0 else 20.0
+
+
 def emergency_stop(side: str, entries: list[tuple[float, float]], per_unit: float, loss_money: float) -> float:
     """The single price at which closing every position loses exactly ``loss_money`` (used as every member's broker-side stop)."""
     lots = sum(lot for _, lot in entries)

@@ -384,8 +384,9 @@ class GridEngine:
         price = view["ask"] if side == "BUY" else view["bid"]
         entries = [(p["price_open"], p["volume"]) for p in live] + [(price, state["lot"])]
         stop_money = grid["stop_global_pct"] * state["equity0"]
-        distance = abs(price - G.emergency_stop(side, entries, view["vpu"], stop_money))
-        plan = {"stop_distance": distance, "reward_multiple": 20.0, "horizon_bars": 1, "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
+        distance = G.safe_distance(price, abs(price - G.emergency_stop(side, entries, view["vpu"], stop_money)))
+        plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1,
+                "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
         limits = pilot.limits_provider()
         limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"], max_open_risk=grid["stop_global_pct"] + limits.max_open_risk)
         member = str(uuid.uuid5(uuid.UUID(state["id"]), f"grid-{state['sent']}"))
@@ -418,6 +419,8 @@ class GridEngine:
                 return
             stop = G.emergency_stop(state["side"], [(p["price_open"], p["volume"]) for p in live], view["vpu"],
                                     grid["stop_global_pct"] * state["equity0"])
+            if state["side"] == "BUY":  # never below half of the lowest entry (a stop under zero is refused by the broker)
+                stop = max(stop, (1 - G.SAFE_SHARE) * min(p["price_open"] for p in live))
             moves = [{"ticket": p["ticket"], "symbol": symbol, "side": state["side"], "new_sl": round(stop, view["digits"]), "peak_r": None}
                      for p in live]
             with pilot._lock:

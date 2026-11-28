@@ -70,6 +70,14 @@ class PureTests(unittest.TestCase):
         self.assertLess(G.emergency_stop("SELL", sell, 100.0, 900.0), G.emergency_stop("SELL", sell[:2], 100.0, 900.0))
         self.assertGreater(G.emergency_stop("BUY", entries, 100.0, 1500.0), G.emergency_stop("BUY", entries[:1], 100.0, 1500.0))
 
+    def test_the_broker_side_stop_and_target_stay_above_zero_for_a_small_lot_on_a_cheap_instrument(self):
+        self.assertEqual(G.safe_distance(4000.0, 40.0), 40.0)                      # a normal case is left alone
+        self.assertEqual(G.safe_distance(2600.0, 3090.0), 1300.0)                  # the global stop would lie below zero: kept inside the price
+        self.assertEqual(G.far_reward(4000.0, 40.0), 20.0)
+        far = G.far_reward(2600.0, 1300.0)
+        self.assertAlmostEqual(2600.0 - far * 1300.0, 2600.0 * 0.6)               # a SELL target stays positive
+        self.assertEqual(G.far_reward(100.0, 0.0), 20.0)
+
     def cycle(self, side="BUY", entries=None, **kw):
         c = G.new_cycle(side, 6.0, 0.2, 10000.0, 4000.0, at(2, 3))
         if entries:
@@ -265,14 +273,15 @@ class FakeBroker:
     """Stands in for the Executor: a terminal with one instrument, positions that really move with the quote."""
     def __init__(self, store):
         self.store, self.bid, self.ask, self.positions, self.next = store, 4000.0, 4000.3, [], 100
+        self.vpu = 100.0
         self.sent, self.moves, self.closed, self.refuse = [], [], [], False
 
     def grid_view(self, symbol, offset_hours=0.0):
         rows = []
         for p in self.positions:
-            gain = p["volume"] * 100 * ((self.bid - p["price_open"]) if p["side"] == "BUY" else (p["price_open"] - self.ask))
+            gain = p["volume"] * self.vpu * ((self.bid - p["price_open"]) if p["side"] == "BUY" else (p["price_open"] - self.ask))
             rows.append({**p, "price_current": self.bid, "profit": round(gain, 2)})
-        return {"bid": self.bid, "ask": self.ask, "vpu": 100.0, "equity": 10000.0, "digits": 2, "volume_min": 0.01, "volume_step": 0.01,
+        return {"bid": self.bid, "ask": self.ask, "vpu": self.vpu, "equity": 10000.0, "digits": 2, "volume_min": 0.01, "volume_step": 0.01,
                 "volume_max": 100.0, "positions": rows}
 
     def send(self, store, **kw):
@@ -447,6 +456,18 @@ class RealGridTests(unittest.TestCase):
         self.engine._halted = lambda when, grid, symbol, strict: "annonce"
         self.tick()
         self.assertEqual(self.broker.closed[-1][1], "grid annonce américaine")
+
+    def test_a_small_lot_on_a_cheap_instrument_gets_a_stop_and_a_target_the_broker_can_accept(self):
+        self.broker.vpu = 1.0                                                # a synthetic index: one dollar per price unit per lot
+        autopilot.set_config(self.store, {"grid": {"fixed_lot": 0.1}}, author="t")
+        self.tick()
+        plan = self.broker.sent[0]["plan"]
+        price = self.broker.ask
+        self.assertLessEqual(plan["stop_distance"], 0.5 * price)                # the unclamped distance would be 15 450, beyond the price
+        self.assertGreater(price - plan["stop_distance"], 0)                    # a BUY stop above zero
+        self.assertGreater(price - plan["reward_multiple"] * plan["stop_distance"], 0)   # and a target a SELL could also have
+        moves = self.broker.moves[-1]
+        self.assertGreaterEqual(moves[0]["new_sl"], 0.5 * price - 1)            # the common emergency stop is clamped the same way
 
     def test_a_refused_first_position_leaves_no_cycle_and_a_refused_addition_is_retried(self):
         self.broker.refuse = True
