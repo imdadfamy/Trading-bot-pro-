@@ -9,6 +9,7 @@ caller. Failed model calls are recorded as such and never counted as analyses.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -18,6 +19,7 @@ from statistics import median
 from uuid import uuid4
 
 from .autopilot_features import atr, features, has_family_word, is_synthetic, planned_trade, skill_pack, spike_stats
+from .exit_rules import clean_rules, gain_r, rules_for, rules_ok, tightened_stop
 from .agents import graph_agent
 from .backtest import BacktestConfig, sma_signal
 from .core import Action, Limits, Report, Snapshot, utcnow
@@ -70,7 +72,20 @@ DEFAULT_CONFIG = {
     "traded_symbols": None,
     # Exit study (simulation only): each BUY/SELL of these arms is also followed on the real bars with every combination of
     # horizon (in bars) and target (multiple of the stop), on the SAME entry, so the exit rules can be compared pair by pair.
-    "exit_study": {"enabled": True, "arms": ["forced:director"], "horizons": [24, 48, 96], "rewards": [1.0, 1.5, 2.0]},
+    "exit_study": {"enabled": True, "arms": ["forced:director"], "horizons": [24, 48, 96], "rewards": [1.0, 1.5, 2.0],
+                   # Management rules followed in simulation on the same entries: the stop at the entry price once the gain reaches
+                   # breakeven_at_r (R = the initial stop distance), or a trailing stop trail_distance_r behind the best gain once it
+                   # reaches trail_start_r. Each is compared pair by pair with the fixed stop and target.
+                   "rules": [{"name": "be1", "breakeven_at_r": 1.0},
+                             {"name": "trail1", "trail_start_r": 1.0, "trail_distance_r": 1.0},
+                             {"name": "trail075", "trail_start_r": 1.25, "trail_distance_r": 0.75}]},
+    # Management of the REAL orders (off by default): once a position has gained breakeven_at_r, its stop moves to the entry price; once
+    # it has gained trail_start_r, its stop follows the best gain at trail_distance_r behind. The stop is only ever tightened, by at
+    # least min_step_r, and the target is untouched. per_symbol: for one instrument, enabled and any of the numbers above.
+    "exit_management": {"enabled": False, "breakeven_at_r": None, "trail_start_r": 1.0, "trail_distance_r": 1.0, "min_step_r": 0.1,
+                        "per_symbol": {}},
+    # Target and delay of one instrument (anything left out follows reward_multiple and horizon_bars): reward_multiple, horizon_bars.
+    "instrument_exit": {},
 }
 EXIT_PREFIX = "exit:"
 BASKET_LIMITS = {"risk_per_trade": (0.0005, 0.10), "max_open_risk": (0.0005, 0.25), "fixed_lot": (0.0001, 100000),
@@ -121,6 +136,8 @@ def get_config(store: ResearchStore) -> dict:
     if raw:
         config.update(json.loads(raw))
     config["basket"] = {**DEFAULT_CONFIG["basket"], **(config.get("basket") or {})}  # settings added later get their default
+    config["exit_study"] = {**DEFAULT_CONFIG["exit_study"], **(config.get("exit_study") or {})}
+    config["exit_management"] = {**DEFAULT_CONFIG["exit_management"], **(config.get("exit_management") or {})}
     return config
 
 
@@ -217,7 +234,33 @@ def set_config(store: ResearchStore, patch: dict, *, author: str) -> dict:
                     or not isinstance(item.get("rewards", []), list) or not 1 <= len(item.get("rewards", [1])) <= 5
                     or any(isinstance(r, bool) or not isinstance(r, (int, float)) or not 0.5 <= r <= 10 for r in item.get("rewards", []))):
                 raise ValueError("exit_study must hold enabled, arms (known arms), horizons (4 to 300 bars, at most 5) and rewards (0.5 to 10, at most 5)")
+            rules = item.get("rules", [])
+            names = [r.get("name") if isinstance(r, dict) else None for r in rules] if isinstance(rules, list) else None
+            if (names is None or len(rules) > 6 or len(set(names)) != len(names)
+                    or any(not isinstance(n, str) or not re.fullmatch(r"[a-z0-9_]{1,20}", n) or n == "geree" for n in names)
+                    or any(not rules_ok(r, extra=("name",)) or clean_rules(r) is None for r in rules)):
+                raise ValueError("exit_study.rules must be at most 6 rules with a unique lowercase name and a breakeven_at_r "
+                                 "or a trail_start_r with a trail_distance_r, each inside its limits")
             item = {**config.get("exit_study", DEFAULT_CONFIG["exit_study"]), **item}
+        elif key == "exit_management":
+            per = item.get("per_symbol", {}) if isinstance(item, dict) else None
+            if (not isinstance(item, dict) or set(item) - set(DEFAULT_CONFIG["exit_management"])
+                    or not rules_ok({k: v for k, v in item.items() if k != "per_symbol"}, allow_enabled=True)
+                    or (item.get("trail_start_r") is None) != (item.get("trail_distance_r") is None) and "trail_start_r" in item
+                    and "trail_distance_r" in item
+                    or not isinstance(per, dict) or len(per) > 24
+                    or any(not isinstance(s, str) or not 1 <= len(s) <= 60 or not rules_ok(v, allow_enabled=True)
+                           for s, v in per.items())):
+                raise ValueError("exit_management must hold enabled (true/false), breakeven_at_r, trail_start_r with trail_distance_r, "
+                                 "min_step_r and per_symbol, each number inside its limits")
+            item = {**config.get("exit_management", DEFAULT_CONFIG["exit_management"]), **item}
+        elif key == "instrument_exit":
+            if (not isinstance(item, dict) or len(item) > 24
+                    or any(not isinstance(s, str) or not 1 <= len(s) <= 60 or not isinstance(v, dict) or set(v) - {"reward_multiple", "horizon_bars"}
+                           or not _number_ok(v.get("reward_multiple"), 0.5, 10)
+                           or not _number_ok(v.get("horizon_bars"), 4, 500)
+                           for s, v in item.items())):
+                raise ValueError("instrument_exit must map instrument names to reward_multiple (0.5 to 10) and horizon_bars (4 to 500)")
         elif key == "instrument_risk":
             if (not isinstance(item, dict) or len(item) > 24
                     or any(not isinstance(s, str) or not 1 <= len(s) <= 60 or not _spec_ok(v, INSTRUMENT_LIMITS, INSTRUMENT_LIMITS)
@@ -284,8 +327,11 @@ def trade_plan(candles: list[Candle], config: dict) -> dict | None:
         else:
             floors["spike"] = SPIKE_FLOOR_PCT * last.close  # too few spikes in the window to measure: the default
     basis = max(floors, key=floors.get)
-    return {"stop_distance": round(floors[basis], 8), "reward_multiple": config["reward_multiple"],
-            "horizon_bars": int(config["horizon_bars"]), "atr_14": round(value, 8), "stop_basis": basis}
+    special = (config.get("instrument_exit") or {}).get(last.symbol) or {}  # an instrument may have its own target and delay
+    reward = special.get("reward_multiple") if special.get("reward_multiple") is not None else config["reward_multiple"]
+    horizon = special.get("horizon_bars") if special.get("horizon_bars") is not None else config["horizon_bars"]
+    return {"stop_distance": round(floors[basis], 8), "reward_multiple": reward,
+            "horizon_bars": int(horizon), "atr_14": round(value, 8), "stop_basis": basis}
 
 
 def resolve_trade(side: str, plan: dict, bars: list[Candle], *, spike_gap: bool = False,
@@ -302,6 +348,7 @@ def resolve_trade(side: str, plan: dict, bars: list[Candle], *, spike_gap: bool 
     target = entry + target_distance if side == "BUY" else entry - target_distance
     mfe = mae = 0.0
     horizon = plan["horizon_bars"]
+    manage = plan.get("manage")  # break-even / trailing stop rules (exit_rules): a new stop applies from the next bar
     for held, bar in enumerate(bars[:horizon], start=1):
         lift = max(bar.ask - bar.bid, 0) if side == "SELL" else 0
         favourable = (bar.high - entry) if side == "BUY" else (entry - (bar.low + lift))
@@ -318,6 +365,10 @@ def resolve_trade(side: str, plan: dict, bars: list[Candle], *, spike_gap: bool 
                     exit_price = min(exit_price, bar.low) if side == "BUY" else max(exit_price, bar.high + lift)
             result = "stop" if hit_stop else "target"
             return _outcome(side, entry, exit_price, distance, result, held, mfe, mae)
+        if manage:
+            moved = tightened_stop(side, entry, distance, stop, mfe, manage)
+            if moved is not None:
+                stop = moved
     if len(bars) >= horizon:
         last = bars[horizon - 1]
         exit_price = last.close + (max(last.ask - last.bid, 0) if side == "SELL" else 0)
@@ -450,6 +501,18 @@ class Autopilot:
                           "rationale": f"same entry as {arm}, horizon {int(horizon)} bars, target {float(reward):g} x the stop (simulation)",
                           "plan": {**plan, "horizon_bars": int(horizon), "reward_multiple": float(reward)}}
                 self._record(cycle_id, symbol, at, twin_arm, action, "open", detail)
+        rules = [(r["name"], clean_rules(r)) for r in study.get("rules", []) if clean_rules(r)]
+        applied = rules_for(config, symbol)  # what the REAL orders of this instrument follow: its simulated twin is "geree"
+        if applied:
+            rules.append(("geree", {k: v for k, v in applied.items() if k != "min_step_r"}))
+        for name, manage in rules:
+            twin_arm = f"{EXIT_PREFIX}{arm}:rule:{name}"
+            detail = {"variant": "exit", "twin_arm": arm, "exit": {"horizon_bars": int(plan["horizon_bars"]),
+                                                                     "reward_multiple": float(plan["reward_multiple"]),
+                                                                     "rule": name, "manage": manage},
+                      "rationale": f"same entry as {arm}, stop managed by rule {name} (simulation)",
+                      "plan": {**plan, "manage": manage}}
+            self._record(cycle_id, symbol, at, twin_arm, action, "open", detail)
 
     def _has_open(self, symbol, arm) -> bool:
         with self.store.journal.connect() as db:
@@ -761,6 +824,56 @@ class Autopilot:
             if result.get("status") == "sent":
                 closed.append(basket_id)
         return closed
+
+    def manage_exits(self, positions) -> list[dict]:
+        """Apply the management rules to the open REAL positions (break-even and trailing stop). Only ever tightens a stop.
+
+        Runs on the ten-second positions view. The best gain of each position is remembered (it survives a restart), a stop
+        is moved by at least ``min_step_r`` and a broker refusal leaves the previous stop in place and is retried later."""
+        if self.executor is None or not positions:
+            return []
+        config = get_config(self.store)
+        orders = {o["position_ticket"]: o for o in self.store.open_orders() if not o.get("basket_id") and o.get("position_ticket")}
+        now = self.clock()
+        moves = []
+        for p in positions:
+            order = orders.get(p.get("ticket"))
+            if order is None:
+                continue
+            rules = rules_for(config, order["symbol"])
+            if not rules:
+                continue
+            entry, price, current = p.get("price_open"), p.get("price_current"), p.get("sl") or 0
+            initial = order.get("stop_loss")
+            if not (entry and price and initial and current > 0):
+                continue
+            distance = abs((order.get("entry") or entry) - initial)  # R: the initial stop distance
+            if distance <= 0:
+                continue
+            side = p["side"]
+            key = f"exit_peak:{p['ticket']}"
+            previous = float(self.store.state_get(key) or 0.0)
+            peak = max(previous, gain_r(side, entry, distance, price))
+            if peak > previous:
+                self.store.state_set(key, repr(peak))
+            wanted = tightened_stop(side, entry, distance, current, peak, rules)
+            if wanted is None or abs(wanted - current) < rules["min_step_r"] * distance:
+                continue
+            retry = self.store.state_get(f"exit_retry:{p['ticket']}")
+            if retry and now < datetime.fromisoformat(retry):
+                continue
+            moves.append({"ticket": p["ticket"], "symbol": order["symbol"], "side": side, "new_sl": wanted,
+                          "peak_r": round(peak, 3), "decision_id": order["decision_id"]})
+        if not moves:
+            return []
+        with self._lock:
+            results = self.executor.move_stops(self.store, moves)
+        for result in results:
+            if result.get("status") == "moved":
+                self.store.state_set(f"exit_moved:{result['ticket']}", "1")
+            elif result.get("status") in ("refused", "failed", "no_quote", "no_connection"):
+                self.store.state_set(f"exit_retry:{result['ticket']}", (now + timedelta(seconds=120)).isoformat())
+        return results
 
     def _live_profit(self, ticket) -> float | None:
         snap = json.loads(self.store.state_get("autopilot_positions") or "null") or {}
@@ -1077,7 +1190,9 @@ class AutopilotRunner:
         self.autopilot.refresh_account()
         try:
             self.autopilot.handle_close_request()
-            self.autopilot.check_baskets(self.autopilot.refresh_positions())
+            positions = self.autopilot.refresh_positions()
+            self.autopilot.check_baskets(positions)
+            self.autopilot.manage_exits(positions)
         except Exception as exc:  # noqa: BLE001
             store.journal.log("autopilot.error", "positions", {"error": type(exc).__name__, "message": str(exc)[:200]})
         if self.autopilot.executor is not None and (self._last_reconcile is None

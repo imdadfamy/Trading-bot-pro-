@@ -158,11 +158,11 @@ def exit_performance(store: ResearchStore, symbol: str | None = None, since: str
         rows = [dict(r) for r in db.execute(query, args)]
     from .autopilot import get_config
     config = get_config(store)
-    baseline = (int(config.get("horizon_bars", 48)), float(config.get("reward_multiple", 2.0)))
+    baseline = (int(config.get("horizon_bars", 48)), float(config.get("reward_multiple", 2.0)), "")
     by_base: dict[str, dict[tuple, dict]] = {}
     for row in rows:
         detail = json.loads(row["detail"])
-        key = (detail["exit"]["horizon_bars"], detail["exit"]["reward_multiple"])
+        key = (detail["exit"]["horizon_bars"], detail["exit"]["reward_multiple"], detail["exit"].get("rule", ""))
         entry = by_base.setdefault(detail["twin_arm"], {}).setdefault(key, {"by_cycle": {}, "rows": []})
         entry["by_cycle"][row["cycle_id"]] = row["r_multiple"]
         entry["rows"].append(row)
@@ -172,13 +172,14 @@ def exit_performance(store: ResearchStore, symbol: str | None = None, since: str
         used = baseline if baseline in variants else None
         z_comparisons = max(len(variants) - 1, 1)
         table = []
-        for (horizon, reward), data in sorted(variants.items()):
+        for (horizon, reward, rule), data in sorted(variants.items()):
             values = [r["r_multiple"] for r in data["rows"]]
             ended = {k: sum(r["result"] == k for r in data["rows"]) for k in ("target", "stop", "timeout")}
             paired = {"n": 0, "difference": None, "difference_interval": None, "underpowered": True,
                       "clearly_better": False, "clearly_worse": False}
-            if data is not reference:
-                diffs = [r - reference["by_cycle"][c] for c, r in data["by_cycle"].items() if c in reference["by_cycle"]]
+            ref = (variants.get((horizon, reward, "")) or reference) if rule else reference  # a rule is read against the fixed exit it manages
+            if data is not ref:
+                diffs = [r - ref["by_cycle"][c] for c, r in data["by_cycle"].items() if c in ref["by_cycle"]]
                 paired["n"] = len(diffs)
                 if len(diffs) >= 2:
                     half = NormalDist().inv_cdf(1 - 0.025 / z_comparisons) * stdev(diffs) / sqrt(len(diffs))
@@ -187,7 +188,7 @@ def exit_performance(store: ResearchStore, symbol: str | None = None, since: str
                                   underpowered=len(diffs) < MIN_SAMPLE)
                     paired["clearly_better"] = bool(not paired["underpowered"] and paired["difference_interval"][0] > 0)
                     paired["clearly_worse"] = bool(not paired["underpowered"] and paired["difference_interval"][1] < 0)
-            table.append({"horizon_bars": horizon, "reward_multiple": reward, "baseline": data is reference,
+            table.append({"horizon_bars": horizon, "reward_multiple": reward, "rule": rule, "baseline": data is reference,
                           **summarize(values, z_comparisons), "ended_on": ended,
                           "mean_bars_held": round(mean(r["bars_held"] for r in data["rows"]), 1), "paired_vs_baseline": paired})
         out[base] = {"variants": table, "baseline_is_current_setting": used is not None}

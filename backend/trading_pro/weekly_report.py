@@ -197,12 +197,13 @@ def _verdicts(instruments: dict, skills: dict, exits: dict) -> dict:
         if better:
             top = max(better, key=lambda v: v["paired_vs_baseline"]["difference"])
             exit_choice[base] = {"verdict": "changer", "horizon_bars": top["horizon_bars"], "reward_multiple": top["reward_multiple"],
-                                 "difference": top["paired_vs_baseline"]["difference"]}
+                                 "rule": top.get("rule", ""), "difference": top["paired_vs_baseline"]["difference"]}
         else:
             exit_choice[base] = {"verdict": "garder le réglage actuel"}
     summary.append("Règle 3 (délai et objectif) : " + ("; ".join(
-        f"{b} : " + (f"passer à {v['horizon_bars']} bougies et {v['reward_multiple']} fois le stop (écart {v['difference']:+.2f} R)" if v["verdict"] == "changer"
-                     else "garder le réglage actuel") for b, v in exit_choice.items()) if exit_choice else "pas de données."))
+        f"{b} : " + ((f"gérer le stop avec la règle « {v['rule']} » (écart {v['difference']:+.2f} R)" if v.get("rule") else
+                      f"passer à {v['horizon_bars']} bougies et {v['reward_multiple']} fois le stop (écart {v['difference']:+.2f} R)")
+                     if v["verdict"] == "changer" else "garder le réglage actuel") for b, v in exit_choice.items()) if exit_choice else "pas de données."))
     return {"instruments": keep, "skills": skills_verdict, "exit": exit_choice, "summary": summary}
 
 
@@ -269,10 +270,10 @@ def render_markdown(report: dict) -> str:
     base = report["exit_study"]["baseline"]
     lines.append(f"Référence : {base['horizon_bars']} bougies, objectif {_n(base['reward_multiple'], 1)} fois le stop.")
     for arm, data in report["exit_study"]["arms"].items():
-        lines += ["", f"**{arm}**", "", "| Délai | Objectif | Suivis | R moyen | Réussite | Fin objectif/stop/délai | Contre la référence |", "|---|---|---|---|---|---|---|"]
+        lines += ["", f"**{arm}**", "", "| Délai | Objectif | Règle du stop | Suivis | R moyen | Réussite | Fin objectif/stop/délai | Contre la référence |", "|---|---|---|---|---|---|---|---|"]
         for var in data["variants"]:
             pp = var["paired_vs_baseline"]
-            lines.append(f"| {var['horizon_bars']} | {_n(var['reward_multiple'], 1)} | {var['trades']} | {_n(var['mean_r'])} | "
+            lines.append(f"| {var['horizon_bars']} | {_n(var['reward_multiple'], 1)} | {var.get('rule') or 'fixe'} | {var['trades']} | {_n(var['mean_r'])} | "
                          f"{_n((var['win_rate'] or 0) * 100, 0) if var['win_rate'] is not None else '—'} % | "
                          f"{var['ended_on']['target']}/{var['ended_on']['stop']}/{var['ended_on']['timeout']} | "
                          f"{'référence' if var['baseline'] else f'{_n(pp['difference'])}{_ci(pp)} (n={pp['n']})'} |")

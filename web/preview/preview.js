@@ -76,6 +76,9 @@ function labeled(container, values) { const section=node("div","stats"); for (co
 function friendly(error) {
   const text = String(error && error.message ? error.message : error);
   if (text.includes("Operator authentication")) return "Clé opérateur manquante ou incorrecte : copie-la depuis la fenêtre noire ouverte par Lancer-Application.bat (elle change à chaque lancement) et colle-la dans le champ « Clé opérateur ».";
+  if (text.startsWith("exit_management")) return "Gestion de la sortie refusée : chaque nombre doit rester dans ses limites (point d'entrée de 0,1 à 10, début du stop suiveur de 0,1 à 10, distance de 0,1 à 5, pas minimal de 0 à 1), le stop suiveur a besoin de son début ET de sa distance.";
+  if (text.startsWith("instrument_exit")) return "Objectif ou délai par instrument refusé : objectif de 0,5 à 10 fois le stop, délai de 4 à 500 bougies.";
+  if (text.startsWith("exit_study.rules")) return "Règles de sortie de l'étude refusées : 6 au plus, chacune avec un nom unique en minuscules et un point d'entrée ou un stop suiveur complet.";
   if (text.startsWith("exit_study")) return "Étude des sorties refusée : méthodes connues, délais de 4 à 300 bougies (5 au plus), objectifs de 0,5 à 10 fois le stop (5 au plus).";
   if (text.startsWith("model_variants")) return "Variantes d'analystes refusées : choisis parmi skills, forced, plainforced, plain, sans doublon.";
   if (text.startsWith("traded_symbols")) return "Instruments tradés refusés : une liste de noms d'instruments.";
@@ -354,7 +357,7 @@ function performanceCards(perf) {
     exitArms.forEach(([base, data]) => {
       append(exitCard, node("div", "label", armName(base)));
       data.variants.forEach(v => { const p = v.paired_vs_baseline || {};
-        append(exitCard, row([`${v.horizon_bars} bougies · objectif ${num(v.reward_multiple)} × le stop${v.baseline ? " (réglage actuel)" : ""}`,
+        append(exitCard, row([v.rule ? `règle de stop « ${v.rule} » · ${v.horizon_bars} bougies · objectif ${num(v.reward_multiple)} × le stop` : `${v.horizon_bars} bougies · objectif ${num(v.reward_multiple)} × le stop${v.baseline ? " (réglage actuel)" : ""}`,
           `${v.trades} suivi${v.trades > 1 ? "s" : ""} (objectif ${v.ended_on.target} · stop ${v.ended_on.stop} · délai ${v.ended_on.timeout}) · R moyen ${num(v.mean_r)} · réussite ${pct(v.win_rate)} · durée moyenne ${num(v.mean_bars_held)} bougies` +
           (!v.baseline && p.n ? ` · contre la référence : ${p.difference_interval ? `écart ${num(p.difference)} [${num(p.difference_interval[0])} ; ${num(p.difference_interval[1])}]` : `${p.n} pair${p.n > 1 ? "es" : "e"}`}` : ""),
           v.baseline ? "RÉFÉRENCE" : p.clearly_better ? "MEILLEUR QUE LA RÉFÉRENCE" : p.clearly_worse ? "PIRE QUE LA RÉFÉRENCE" : (p.underpowered || v.small_sample) ? "TROP PEU DE DONNÉES" : "INDISTINGUABLE"])); });
@@ -690,6 +693,25 @@ function settingsPage() {
     const [exHLabel,exH]=formLabel("Délais en bougies (4 à 300, jusqu'à 5)","text",(ex.horizons||[]).join(", "));
     const [exRLabel,exR]=formLabel("Objectifs en multiples du stop (0,5 à 10, jusqu'à 5)","text",(ex.rewards||[]).join(", "));
     const exGrid=node("div","form-group");append(exGrid,exArmsLabel,exHLabel,exRLabel);append(exitBox,exOnWrap,exGrid);append(group,exitBox);
+    // management of the REAL orders: break-even and trailing stop (only ever tightens the stop; off by default)
+    const em=cfg.exit_management||{};const manageBox=node("div","symbol-checks basket-box");
+    append(manageBox,node("div","label","Gestion de la sortie des ordres réels (stop suiveur)"),
+      node("small","","Quand une position gagne le seuil choisi, son stop est resserré chez le courtier : au prix d'entrée (point d'entrée), puis suivant le meilleur gain à distance fixe (stop suiveur). Le stop ne peut que se rapprocher, jamais s'éloigner, et l'objectif ne bouge pas. Les distances sont en R : 1 R = la distance du stop de départ. Les mêmes règles sont suivies en simulation sur les mêmes entrées (page Agents IA) pour les comparer au stop fixe. Les paniers ne sont pas concernés."));
+    const [mOnLabel,mOn]=checkLabel("Gérer la sortie des ordres réels",!!em.enabled);const mOnWrap=node("div","pick");append(mOnWrap,mOnLabel);
+    const [mBeLabel,mBe]=formLabel("Stop au prix d'entrée à partir d'un gain de (R, vide = jamais)","number",em.breakeven_at_r==null?"":em.breakeven_at_r);
+    const [mStartLabel,mStart]=formLabel("Le stop suiveur démarre à un gain de (R, vide = pas de stop suiveur)","number",em.trail_start_r==null?"":em.trail_start_r);
+    const [mDistLabel,mDist]=formLabel("Il suit le meilleur gain à une distance de (R)","number",em.trail_distance_r==null?"":em.trail_distance_r);
+    const [mStepLabel,mStep]=formLabel("Pas minimal de déplacement (R)","number",em.min_step_r==null?0.1:em.min_step_r);
+    [mBe,mStart,mDist,mStep].forEach(i=>i.step="any");
+    const mGrid=node("div","form-group");append(mGrid,mBeLabel,mStartLabel,mDistLabel,mStepLabel);append(manageBox,mOnWrap,mGrid);
+    // target and delay of one instrument
+    append(manageBox,node("div","label","Objectif et délai par instrument (vide = réglage général)"),
+      node("small","","Par exemple un objectif plus proche pour les Drift Switch, dont la position monte rarement de plus de 0,3 R. Cela change le plan de toutes les méthodes sur cet instrument, donc la simulation comme les ordres réels."));
+    const exitGrid=node("div","inst-grid");["Instrument","Objectif (× le stop)","Délai (bougies)"].forEach(h=>append(exitGrid,node("div","inst-head",h)));
+    const exitRows=known.map(name=>{const s=(cfg.instrument_exit||{})[name]||{};
+      const cell=v=>{const i=node("input");i.type="number";i.step="any";i.placeholder="—";i.value=v==null?"":v;return i;};
+      const r={name,reward:cell(s.reward_multiple),horizon:cell(s.horizon_bars)};append(exitGrid,node("div","inst-name",name),r.reward,r.horizon);return r;});
+    const exitScroll=node("div","inst-scroll");append(exitScroll,exitGrid);append(manageBox,exitScroll);append(group,manageBox);
     const save=node("button","","Enregistrer les réglages des agents");
     save.addEventListener("click",async()=>{
       const patch={symbols:fields.symbols.value.split(",").map(s=>s.trim()).filter(Boolean),timeframe:fields.timeframe.value.trim(),execution_arms:fields.execution_arms.value.split(",").map(s=>s.trim()).filter(Boolean),opposite_signal_policy:fields.opposite_signal_policy.value.trim()};
@@ -702,6 +724,12 @@ function settingsPage() {
       patch.traded_symbols=(tradedPicked.length===analysedPicked.size&&tradedPicked.every(s=>analysedPicked.has(s)))?null:tradedPicked;
       const list=i=>i.value.split(",").map(s=>s.trim()).filter(Boolean);
       patch.exit_study={enabled:exOn.checked,arms:list(exArms),horizons:list(exH).map(Number),rewards:list(exR).map(Number)};
+      patch.exit_management={enabled:mOn.checked,breakeven_at_r:plain(mBe),trail_start_r:plain(mStart),trail_distance_r:plain(mDist),min_step_r:plain(mStep)===null?0.1:plain(mStep)};
+      patch.exit_management.per_symbol=em.per_symbol||{};
+      patch.instrument_exit={};
+      exitRows.forEach(r=>{const own={};if(plain(r.reward)!==null)own.reward_multiple=plain(r.reward);if(plain(r.horizon)!==null)own.horizon_bars=plain(r.horizon);
+        if(Object.keys(own).length)patch.instrument_exit[r.name]=own;});
+      if(patch.exit_management.enabled&&!em.enabled&&typeof confirm==="function"&&!confirm("Activer la gestion de la sortie des ordres réels ? Le stop de chaque position sera resserré chez le courtier selon les seuils choisis (jamais éloigné). Compte démo uniquement."))return;
       patch.instrument_risk={};
       instRows.forEach(r=>{
         const single={};if(pct(r.sRisk)!==null)single.risk_per_trade=pct(r.sRisk);if(plain(r.sLot)!==null)single.fixed_lot=plain(r.sLot);

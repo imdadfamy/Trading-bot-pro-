@@ -428,6 +428,66 @@ class Executor:
                 return False
         return True  # not visible yet: the next reconciliation checks it again
 
+    def move_stops(self, store, moves: list[dict]) -> list[dict]:
+        """Tighten the stop of open positions of this project (never loosen it, never touch the target), on one connection.
+
+        Each move is ``{ticket, symbol, side, new_sl, peak_r}``. A refusal or an error leaves the previous stop in place, which
+        is still a valid protection: it is journaled and retried later, and never arms the emergency stop."""
+        try:
+            mt5, _ = self._connect()
+        except RuntimeError:
+            return [{"ticket": m["ticket"], "status": "no_connection"} for m in moves]
+        results = []
+        try:
+            positions = {getattr(p, "ticket", None): p for p in self._ours(mt5)}
+            for move in moves:
+                try:
+                    results.append(self._move_one(mt5, store, positions.get(move["ticket"]), move))
+                except Exception as exc:  # noqa: BLE001 - the old stop stays; one bad position must not block the others
+                    store.journal.log("autopilot.stop_move_failed", str(move["ticket"]),
+                                      {"symbol": move.get("symbol"), "error": type(exc).__name__, "message": str(exc)[:160]})
+                    results.append({"ticket": move["ticket"], "status": "failed"})
+        except Refused:
+            results += [{"ticket": m["ticket"], "status": "no_connection"} for m in moves[len(results):]]
+        finally:
+            mt5.shutdown()
+        return results
+
+    def _move_one(self, mt5, store, position, move) -> dict:
+        ticket = move["ticket"]
+        if position is None:
+            return {"ticket": ticket, "status": "not_open"}
+        long = getattr(position, "type", 0) == 0
+        old_sl, target = getattr(position, "sl", 0) or 0, getattr(position, "tp", 0) or 0
+        if old_sl <= 0 or target <= 0:
+            return {"ticket": ticket, "status": "unprotected"}  # the follow-up closes a position without protection
+        info, tick = mt5.symbol_info(position.symbol), mt5.symbol_info_tick(position.symbol)
+        if info is None or tick is None:
+            return {"ticket": ticket, "status": "no_quote"}
+        new_sl = float(move["new_sl"])
+        # the broker keeps a minimum distance between the price and the stop: stay a margin outside it
+        spread = max(tick.ask - tick.bid, 0.0)
+        minimum = 1.5 * (getattr(info, "trade_stops_level", 0) or 0) * info.point + spread
+        new_sl = min(new_sl, tick.bid - minimum) if long else max(new_sl, tick.ask + minimum)
+        size = float(info.trade_tick_size)
+        new_sl = round(round(new_sl / size) * size, int(getattr(info, "digits", 2)))
+        if (long and new_sl <= old_sl) or (not long and new_sl >= old_sl):
+            return {"ticket": ticket, "status": "not_tighter"}  # too close to the price, or already as tight: try again later
+        request = {"action": getattr(mt5, "TRADE_ACTION_SLTP", 2), "symbol": position.symbol, "position": ticket,
+                   "sl": new_sl, "tp": target, "magic": MAGIC}
+        check = mt5.order_check(request)
+        result = None
+        if check is not None and check.retcode == 0:
+            result = mt5.order_send(request)
+        if result is None or getattr(result, "retcode", None) not in (10008, 10009):
+            reason = "check refused" if check is None or check.retcode != 0 else f"retcode {getattr(result, 'retcode', None)}"
+            store.journal.log("autopilot.stop_move_failed", str(ticket), {"symbol": position.symbol, "old_sl": old_sl, "new_sl": new_sl,
+                                                                         "reason": reason})
+            return {"ticket": ticket, "status": "refused"}
+        store.journal.log("autopilot.stop_moved", str(ticket), {"symbol": position.symbol, "side": move.get("side"), "old_sl": old_sl,
+                                                              "new_sl": new_sl, "peak_r": move.get("peak_r")})
+        return {"ticket": ticket, "status": "moved", "old_sl": old_sl, "new_sl": new_sl}
+
     def _close(self, mt5, position) -> dict:
         info = mt5.symbol_info(position.symbol)
         tick = mt5.symbol_info_tick(position.symbol)
@@ -486,6 +546,8 @@ class Executor:
                 profit = sum((getattr(d, "profit", 0) or 0) + (getattr(d, "commission", 0) or 0) + (getattr(d, "swap", 0) or 0)
                              + (getattr(d, "fee", 0) or 0) for d in deals)
                 reason = REASONS.get(getattr(outs[-1], "reason", None), "autre")
+                if reason == "stop" and store.state_get(f"exit_moved:{row['position_ticket']}"):
+                    reason = "stop suiveur"  # its stop had been moved by the management rules: a gain kept, not a plain stop
                 store.close_order(row["decision_id"], state="closed", profit=round(profit, 2), reason=reason, now=now)
                 store.journal.log("autopilot.order_closed", row["decision_id"],
                                   {"symbol": row["symbol"], "arm": row["arm"], "profit": round(profit, 2), "reason": reason})

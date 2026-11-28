@@ -85,6 +85,8 @@
     "autopilot.error": "Pilote automatique : erreur interne",
     "autopilot.scored": "Qualité d'une direction mesurée à horizon fixe",
     "autopilot.order_sent": "Ordre automatique envoyé au compte démo",
+    "autopilot.stop_moved": "Stop d'un ordre réel resserré (point d'entrée ou stop suiveur)",
+    "autopilot.stop_move_failed": "Le courtier n'a pas accepté de resserrer le stop d'un ordre réel : l'ancien stop reste en place",
     "autopilot.report_written": "Rapport de collecte du jour enregistré dans le dossier des rapports",
     "autopilot.basket_opened": "Panier ouvert : toutes les positions sont en place, chacune avec son stop et son objectif",
     "autopilot.basket_cancelled": "Panier annulé : une position a échoué, celles déjà ouvertes ont été fermées",

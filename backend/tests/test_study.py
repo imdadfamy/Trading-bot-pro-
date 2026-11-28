@@ -96,7 +96,7 @@ class TradedInstrumentsTests(unittest.TestCase):
 
 
 class ExitStudyTests(unittest.TestCase):
-    SETTINGS = {"symbols": ["XAUUSD"], "exit_study": {"enabled": True, "arms": ["det:graph"], "horizons": [24, 48], "rewards": [1.0, 2.0]}}
+    SETTINGS = {"symbols": ["XAUUSD"], "exit_study": {"enabled": True, "arms": ["det:graph"], "horizons": [24, 48], "rewards": [1.0, 2.0], "rules": []}}
 
     def start(self, temp):
         clock = {"now": NOW}
