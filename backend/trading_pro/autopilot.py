@@ -31,6 +31,7 @@ from .store import ResearchStore
 
 MODES = ("off", "observe", "demo_auto")
 DEMO_AUTO_PHRASE = "ACTIVER LES ORDRES AUTOMATIQUES DEMO"
+GRID_PHRASE = "ACTIVER LA GRILLE DEMO"
 MODEL_VARIANTS = ("plain", "skills", "forced", "plainforced")  # plainforced = forced BUY/SELL answer, without features or skills
 ARM_NAMES = {"rule:sma_cross", "det:graph", "random:coin", "ai:director", *(f"{v}:{a}" for v in MODEL_VARIANTS
                                                                          for a in ("graph", "quant", "news", "director"))}
@@ -51,16 +52,6 @@ DEFAULT_CONFIG = {
     # instrument: "ignore" (record and show it, the position keeps its stop and target), "close_if_profit" (take the gain)
     # or "close". The opposite position is never opened in the same breath: no blind reversal.
     "opposite_signal_policy": "ignore",
-    # Basket mode. simulate: on these instruments every BUY/SELL of an execution arm also opens a SIMULATED basket of
-    # identical positions (same stop and target as the single position) that closes as a whole when its gain reaches
-    # target_usd; one basket at a time per instrument and arm. enabled: the same as REAL demo orders, in place of the single
-    # order on these instruments (off by default). The single-position system is left untouched everywhere else.
-    "basket": {"symbols": ["Volatility 10 Index"], "positions": 20, "target_usd": 50.0, "simulate": True, "enabled": False,
-               # The basket's OWN risk settings (None = follow the general risk settings): total risk of the basket as a share of
-               # the capital, the cap on open risk while a basket is open, a fixed lot for EACH member, the spread limit.
-               "risk_per_trade": None, "max_open_risk": None, "fixed_lot": None, "max_spread": None,
-               # Per instrument: positions, target_usd, risk_per_trade, fixed_lot (anything left out follows the basket setting).
-               "per_symbol": {}},
     # Per-instrument risk of the SINGLE order (anything left out follows the general risk settings): risk_per_trade (a share of
     # the capital) or fixed_lot (the lot of one position, which wins over the risk).
     "instrument_risk": {},
@@ -68,7 +59,7 @@ DEFAULT_CONFIG = {
     # trade, so it is off by default; "plainforced" replaces it as the no-skills baseline: same forced BUY/SELL rule as "forced",
     # without the features and skills, so forced against plainforced measures what the skills add. "skills" feeds the AI director.
     "model_variants": ["skills", "forced", "plainforced"],
-    # Instruments that may receive REAL orders (single or basket). None = every analysed instrument. The others are analysed and
+    # Instruments that may receive REAL orders (single order; the grid has its own list). None = every analysed instrument. The others are analysed and
     # simulated only, so the learning goes on everywhere while the money is exposed where the operator chose.
     "traded_symbols": None,
     # Exit study (simulation only): each BUY/SELL of these arms is also followed on the real bars with every combination of
@@ -93,12 +84,7 @@ DEFAULT_CONFIG = {
     "grid": DEFAULT_GRID,
 }
 EXIT_PREFIX = "exit:"
-BASKET_LIMITS = {"risk_per_trade": (0.0005, 0.10), "max_open_risk": (0.0005, 0.25), "fixed_lot": (0.0001, 100000),
-                 "max_spread": (0, 100000), "positions": (2, 50), "target_usd": (1, 100000)}
 INSTRUMENT_LIMITS = {"risk_per_trade": (0.0005, 0.05), "fixed_lot": (0.0001, 100000)}
-PER_SYMBOL_KEYS = ("positions", "target_usd", "risk_per_trade", "fixed_lot")
-BASKET_PREFIX = "basket:"
-BASKET_ASSUMED_EQUITY = 10000.0  # only used when the account equity has never been read
 OPPOSITE_POLICIES = ("ignore", "close_if_profit", "close")
 CLOSE_ALL_PHRASE = "FERMER TOUTES LES POSITIONS DEMO"
 CONFIG_LIMITS = {"model_every_minutes": (5, 1440), "horizon_bars": (4, 500), "stop_atr_multiple": (0.5, 10),
@@ -140,7 +126,7 @@ def get_config(store: ResearchStore) -> dict:
     config = dict(DEFAULT_CONFIG)
     if raw:
         config.update(json.loads(raw))
-    config["basket"] = {**DEFAULT_CONFIG["basket"], **(config.get("basket") or {})}  # settings added later get their default
+    config.pop("basket", None)  # the basket mode was removed: an old saved setting is simply dropped
     config["exit_study"] = {**DEFAULT_CONFIG["exit_study"], **(config.get("exit_study") or {})}
     config["exit_management"] = {**DEFAULT_CONFIG["exit_management"], **(config.get("exit_management") or {})}
     config["grid"] = {**DEFAULT_GRID, **(config.get("grid") or {})}
@@ -166,25 +152,6 @@ def single_terms(config: dict, symbol: str, limits: Limits, risk: dict) -> tuple
     return limits, risk
 
 
-def basket_terms(config: dict, symbol: str, limits: Limits, risk: dict) -> dict:
-    """Everything a basket needs, from ITS OWN settings first (per instrument, then the basket's), then the general ones."""
-    basket = config.get("basket") or {}
-    spec = (basket.get("per_symbol") or {}).get(symbol) or {}
-
-    def pick(key):
-        return spec[key] if spec.get(key) is not None else basket.get(key)
-    risk = dict(risk)
-    if pick("risk_per_trade") is not None:
-        limits = replace(limits, risk_per_trade=float(pick("risk_per_trade")))
-    if basket.get("max_open_risk") is not None:
-        limits = replace(limits, max_open_risk=float(basket["max_open_risk"]))
-    if basket.get("max_spread") is not None:
-        limits = replace(limits, max_spread=float(basket["max_spread"]))
-    return {"positions": int(pick("positions") or DEFAULT_CONFIG["basket"]["positions"]),
-            "target_usd": float(pick("target_usd") or DEFAULT_CONFIG["basket"]["target_usd"]),
-            "member_lot": float(pick("fixed_lot")) if pick("fixed_lot") is not None else None, "limits": limits, "risk": risk}
-
-
 def timeframe_for(config: dict, symbol: str) -> str:
     return config.get("symbol_timeframes", {}).get(symbol, config["timeframe"])
 
@@ -204,24 +171,6 @@ def set_config(store: ResearchStore, patch: dict, *, author: str) -> dict:
         elif key == "execution_arms":
             if not isinstance(item, list) or len(item) > 6 or any(a not in ARM_NAMES for a in item):
                 raise ValueError("execution_arms must be a list of known arms, for example skills:director")
-        elif key == "basket":
-            if (not isinstance(item, dict) or set(item) - set(DEFAULT_CONFIG["basket"])
-                    or not isinstance(item.get("symbols", []), list) or len(item.get("symbols", [])) > 12
-                    or any(not isinstance(s, str) or not 1 <= len(s) <= 60 for s in item.get("symbols", []))
-                    or not isinstance(item.get("simulate", True), bool) or not isinstance(item.get("enabled", False), bool)):
-                raise ValueError("basket must hold symbols (list), positions, target_usd, simulate and enabled (true/false)")
-            for sub, (low, high) in {"positions": (2, 50), "target_usd": (1, 100000)}.items():
-                if sub in item and (isinstance(item[sub], bool) or not isinstance(item[sub], (int, float)) or not low <= item[sub] <= high):
-                    raise ValueError(f"basket.{sub} must be between {low} and {high}")
-            for sub in ("risk_per_trade", "max_open_risk", "fixed_lot", "max_spread"):
-                if sub in item and not _number_ok(item[sub], *BASKET_LIMITS[sub]):
-                    raise ValueError(f"basket.{sub} must be empty or between {BASKET_LIMITS[sub][0]} and {BASKET_LIMITS[sub][1]}")
-            per_symbol = item.get("per_symbol", {})
-            if (not isinstance(per_symbol, dict) or len(per_symbol) > 24
-                    or any(not isinstance(s, str) or not 1 <= len(s) <= 60 or not _spec_ok(v, PER_SYMBOL_KEYS, BASKET_LIMITS)
-                           for s, v in per_symbol.items())):
-                raise ValueError("basket.per_symbol must map instrument names to positions, target_usd, risk_per_trade, fixed_lot within their limits")
-            item = {**config.get("basket", DEFAULT_CONFIG["basket"]), **item}
         elif key == "model_variants":
             if not isinstance(item, list) or not 1 <= len(item) <= len(MODEL_VARIANTS) or any(v not in MODEL_VARIANTS for v in item) \
                     or len(set(item)) != len(item):
@@ -469,39 +418,6 @@ class Autopilot:
                                {"cycle_id": cycle_id, "symbol": symbol, "arm": arm, "action": action, "status": status})
         return decision_id
 
-    # -- basket twin (simulation): the same decision, traded as a basket that closes as a whole on a money target
-    def _basket_risk_money(self, risk_per_trade: float) -> tuple[float, bool]:
-        account = json.loads(self.store.state_get("autopilot_account") or "null") or {}
-        equity = float(account.get("equity") or account.get("balance") or 0)
-        assumed = equity <= 0
-        if assumed:
-            equity = BASKET_ASSUMED_EQUITY
-        return equity * float(risk_per_trade), assumed
-
-    def _basket_twin(self, cycle_id, symbol, at, arm, action, plan, config, origin_id, origin_status) -> None:
-        basket = config.get("basket") or {}
-        if not basket.get("simulate") or symbol not in basket.get("symbols", []) or arm not in config.get("execution_arms", []):
-            return
-        terms = basket_terms(config, symbol, self.limits_provider(), {})
-        risk_money, assumed = self._basket_risk_money(terms["limits"].risk_per_trade)
-        target_usd = terms["target_usd"]
-        # The basket's total risk is the single position's risk (0.5% of equity by default), so +target_usd is
-        # target_usd / risk_money times the stop distance; the positions' own target (reward_multiple) still applies.
-        target_r = target_usd / risk_money if risk_money > 0 else plan["reward_multiple"]
-        detail = {"variant": "basket",
-                  "rationale": f"basket of {terms['positions']} identical positions, closed together at +{target_usd:g} USD (simulation)",
-                  "twin_of": origin_id if origin_status == "open" else None,
-                  "basket": {"positions": terms["positions"], "target_usd": target_usd, "risk_money": round(risk_money, 2),
-                             "target_r": round(target_r, 4), "equity_assumed": assumed,
-                             "risk_per_trade": terms["limits"].risk_per_trade, "lot_based": terms["member_lot"] is not None}}
-        twin_arm = BASKET_PREFIX + arm
-        if self._has_open(symbol, twin_arm):  # one basket at a time: the next one starts only once this one is closed
-            status = "skipped_open"
-        else:
-            status = "open"
-            detail["plan"] = {**plan, "reward_multiple": round(min(plan["reward_multiple"], target_r), 6)}
-        self._record(cycle_id, symbol, at, twin_arm, action, status, detail)
-
     def _exit_twins(self, cycle_id, symbol, at, arm, action, plan, config) -> None:
         """Follow the SAME entry under every horizon and target of the exit study (simulation only, paired by construction)."""
         study = config.get("exit_study") or {}
@@ -672,7 +588,6 @@ class Autopilot:
                 decision_id = self._record(cycle_id, symbol, last.closed_at, arm, action.value, status, detail)
                 summary["arms"][arm] = f"{action.value}/{status}"
                 if action != Action.WAIT and plan is not None:
-                    self._basket_twin(cycle_id, symbol, last.closed_at, arm, action.value, plan, config, decision_id, status)
                     self._exit_twins(cycle_id, symbol, last.closed_at, arm, action.value, plan, config)
                 if scored and action != Action.WAIT and plan is not None:
                     with self.store.journal.connect() as db:
@@ -783,23 +698,13 @@ class Autopilot:
                             else "US announcement calendar missing")
                 except ValueError:
                     halt = "US announcement calendar invalid"
-            basket = config.get("basket") or {}
-            as_basket = bool(basket.get("enabled")) and symbol in basket.get("symbols", [])
             try:
-                if as_basket:  # the basket has its own settings, apart from the single order's
-                    terms = basket_terms(config, symbol, self.limits_provider(), self.risk_provider())
-                    limits, risk_terms = terms["limits"], terms["risk"]
-                else:
-                    limits, risk_terms = single_terms(config, symbol, self.limits_provider(), self.risk_provider())
+                limits, risk_terms = single_terms(config, symbol, self.limits_provider(), self.risk_provider())
                 options = dict(decision_id=row["decision_id"], symbol=symbol, side=row["action"], arm=arm,
                                plan={**plan, "max_age_seconds": int(plan["horizon_bars"] * step)}, limits=limits,
                                risk=risk_terms, ai_spend=self.store.costs()["total_usd"], offset_hours=self.offset_hours,
                                now=now, halt=halt, rationale=json.loads(row["detail"]).get("rationale", ""))
-                if as_basket:  # a basket of identical positions in place of the single order, all or nothing
-                    report = self.executor.send_basket(self.store, positions=terms["positions"], target_usd=terms["target_usd"],
-                                                       member_lot=terms["member_lot"], **options)
-                else:
-                    report = self.executor.send(self.store, **options)
+                report = self.executor.send(self.store, **options)
             except Exception as exc:  # noqa: BLE001 - an execution problem must never stop the analysis
                 self.store.journal.log("autopilot.error", symbol, {"error": type(exc).__name__, "message": str(exc)[:200]})
                 summary.setdefault("orders", {})[arm] = f"error:{type(exc).__name__}"
@@ -813,34 +718,6 @@ class Autopilot:
         if not basket_id:
             return [order]
         return [o for o in self.store.open_orders() if o.get("basket_id") == basket_id]
-
-    def check_baskets(self, positions) -> list[str]:
-        """Close a basket as a whole when the money it made (closed members + floating members) reaches its target."""
-        if self.executor is None or not positions:
-            return []
-        groups: dict[str, list[dict]] = {}
-        for order in self.store.open_orders():
-            if order.get("basket_id"):
-                groups.setdefault(order["basket_id"], []).append(order)
-        live = {p.get("ticket"): float(p.get("profit") or 0.0) for p in positions}
-        closed = []
-        for basket_id, members in groups.items():
-            meta = json.loads(self.store.state_get(f"basket:{basket_id}") or "null") or {}
-            target = float(meta.get("target_usd") or 0)
-            if target <= 0:
-                continue
-            total = self.store.basket_realised(basket_id) + sum(live.get(m["position_ticket"], 0.0) for m in members)
-            if total < target:
-                continue
-            with self._lock:
-                result = self.executor.close_tickets(self.store, [m["position_ticket"] for m in members],
-                                                     reason=f"basket target {target:g}")
-            self.store.journal.log("autopilot.basket_target", basket_id, {"symbol": meta.get("symbol"), "total": round(total, 2),
-                                                                         "target": target, "members": len(members),
-                                                                         "close": result.get("status")})
-            if result.get("status") == "sent":
-                closed.append(basket_id)
-        return closed
 
     def grid_engine(self):
         """The grid engine, created on first use (kept out of the import chain of this module)."""
@@ -1217,7 +1094,6 @@ class AutopilotRunner:
         try:
             self.autopilot.handle_close_request()
             positions = self.autopilot.refresh_positions()
-            self.autopilot.check_baskets(positions)
             self.autopilot.manage_exits(positions)
         except Exception as exc:  # noqa: BLE001
             store.journal.log("autopilot.error", "positions", {"error": type(exc).__name__, "message": str(exc)[:200]})

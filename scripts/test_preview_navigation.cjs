@@ -80,7 +80,7 @@ async function run() {
   const message = vm.runInContext('friendly(new Error("Operator authentication required"))', context);
   assert.match(message, /Clé opérateur manquante ou incorrecte/);
   assert.match(vm.runInContext('friendly(new Error("autre chose"))', context), /autre chose/);
-  assert.match(vm.runInContext('friendly(new Error("basket.positions must be between 2 and 50"))', context), /Réglage du panier refusé/);
+  assert.match(vm.runInContext('friendly(new Error("grid.positions must be between 2 and 10"))', context), /Réglage de la grille refusé/);
   assert.match(vm.runInContext('friendly(new Error("instrument_risk must map instrument names"))', context), /Risque ou lot par instrument refusé/);
   assert.match(vm.runInContext('friendly(new Error("exit_management must hold enabled"))', context), /Gestion de la sortie refusée/);
   assert.match(vm.runInContext('friendly(new Error("instrument_exit must map instrument names"))', context), /Objectif ou délai par instrument refusé/);

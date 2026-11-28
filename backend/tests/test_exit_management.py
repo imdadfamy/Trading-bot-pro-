@@ -239,7 +239,7 @@ class PilotManageTests(unittest.TestCase):
         self.pilot.manage_exits([self.position(2003.7, sl=2000.6)])  # the stop would move by 0.1, less than 0.1 R (0.3)
         self.assertEqual(len(self.stub.calls), 1)
 
-    def test_nothing_happens_when_off_for_the_instrument_or_for_a_basket_member(self):
+    def test_nothing_happens_when_off_for_the_instrument_or_for_a_grid_position(self):
         autopilot.set_config(self.store, {"exit_management": {"enabled": False}}, author="t")
         self.assertEqual(self.pilot.manage_exits([self.position(2005.0)]), [])
         autopilot.set_config(self.store, {"exit_management": {"enabled": True, "per_symbol": {"XAUUSD": {"enabled": False}}}}, author="t")
@@ -249,7 +249,7 @@ class PilotManageTests(unittest.TestCase):
                                 position_ticket=556, entry=2000.0, stop_loss=1997.0, take_profit=2006.0, basket_id="B")
         member = {**self.position(2005.0), "ticket": 556}
         self.store.close_order("o1", state="closed", profit=1.0, reason="x", now=base.NOW)
-        self.assertEqual(self.pilot.manage_exits([member]), [])  # a basket closes as a whole, its members keep their stops
+        self.assertEqual(self.pilot.manage_exits([member]), [])  # a grid cycle closes as a whole, its positions keep their stops
         self.assertEqual(self.stub.calls, [])
 
     def test_a_refusal_is_retried_later_and_a_moved_stop_is_remembered_for_the_close_reason(self):

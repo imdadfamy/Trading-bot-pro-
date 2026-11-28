@@ -118,7 +118,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual((health["cycles"], len(health["interruptions"]), health["interruptions"][0]["minutes"]), (5, 1, 80))
             self.assertEqual(health["errors"], {"MT5 login refused (code -6)": 1})
             self.assertEqual((costs["total_usd"], costs["calls"]), (0.5, 1))
-            self.assertEqual((real["single_net"], real["baskets_net"], real["baskets_lost"]), (12.5, -210.0, 1))
+            self.assertEqual((real["single_net"], real["groups_net"], real["groups_lost"]), (12.5, -210.0, 1))
 
     def test_the_markdown_and_the_service_route_carry_the_same_report(self):
         with tempfile.TemporaryDirectory() as temp:

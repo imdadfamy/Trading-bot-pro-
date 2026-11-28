@@ -104,7 +104,7 @@ class Executor:
 
     @staticmethod
     def _slots(mine, store, exclude=frozenset()) -> int:
-        """Positions counted against the limit: a basket of identical positions takes ONE slot, not one per member."""
+        """Positions counted against the limit: a grid cycle (a group of positions) takes ONE slot, not one per member."""
         basket_of = {o["position_ticket"]: o.get("basket_id") for o in store.open_orders()}
         singles, baskets = 0, set()
         for position in mine:
@@ -237,54 +237,8 @@ class Executor:
                               {"symbol": symbol, "arm": arm, "code": refusal.code, "message": str(refusal)[:200]})
             return {"state": "refused", "code": refusal.code, "message": str(refusal)}
 
-    def send_basket(self, store, *, decision_id: str, symbol: str, side: str, arm: str, plan: dict, limits: Limits,
-                    risk: dict, ai_spend: float, offset_hours: float, now: datetime, halt: str | None, rationale: str = "",
-                    positions: int, target_usd: float, member_lot: float | None = None) -> dict:
-        """Open ``positions`` identical positions in a row, ALL OR NOTHING; the pilot closes them together at ``target_usd``.
-
-        Every member goes through the whole chain of ``send`` (stop on entries, demo account, live quote, risk engine with
-        the basket's risk split between its members, broker check, stop and target at the broker, protection check). If a
-        member fails, the ones already open are closed at once and the basket is cancelled. A member with an unknown
-        outcome arms the emergency stop as usual and the members already open keep their broker-side protection.
-        """
-        basket = {"id": decision_id, "n": int(positions), "tickets": [], "target_usd": float(target_usd),
-                  "member_lot": float(member_lot) if member_lot else None}  # the basket's own lot, for EACH member
-        store.state_set(f"basket:{decision_id}", json.dumps({"symbol": symbol, "arm": arm, "side": side, "positions": int(positions),
-                                                             "target_usd": float(target_usd), "at": now.isoformat()}))
-        opened = []
-        failure = None
-        for index in range(int(positions)):
-            member = str(uuid.uuid5(uuid.UUID(decision_id), f"basket-{index}"))  # distinct, stable ids: a retry is a duplicate
-            report = self.send(store, decision_id=member, symbol=symbol, side=side, arm=arm, plan=plan, limits=limits,
-                               risk=risk, ai_spend=ai_spend, offset_hours=offset_hours, now=now, halt=halt,
-                               rationale=rationale, basket=basket)
-            if report.get("state") == "open" and report.get("ticket"):
-                basket["tickets"].append(int(report["ticket"]))
-                opened.append(report)
-                continue
-            failure = report
-            break
-        if failure is None:
-            store.journal.log("autopilot.basket_opened", decision_id, {"symbol": symbol, "arm": arm, "side": side,
-                                                                      "positions": len(opened), "target_usd": float(target_usd)})
-            return {"state": "open", "ticket": opened[0]["ticket"], "members": len(opened), "basket_id": decision_id,
-                    "volume": round(sum(r["volume"] for r in opened), 4)}
-        if not opened:  # the first member was refused: nothing happened, exactly like a single order
-            return {**failure, "members": 0}
-        if failure.get("state") == "uncertain":  # the emergency stop is armed; what is open stays protected at the broker
-            store.journal.log("autopilot.basket_partial", decision_id, {"symbol": symbol, "open": len(opened)})
-            return {**failure, "state": "basket_partial", "members": len(opened)}
-        result = self.close_tickets(store, basket["tickets"], reason="basket cancelled")
-        store.add_alert("basket_cancelled", f"Panier annulé sur {symbol} : {len(opened)} position(s) ouverte(s) puis fermée(s) "
-                        f"({failure.get('code') or failure.get('state')}).")
-        store.journal.log("autopilot.basket_cancelled", decision_id, {"symbol": symbol, "opened": len(opened),
-                                                                     "reason": failure.get("code") or failure.get("state"),
-                                                                     "close": result.get("status")})
-        return {"state": "basket_cancelled", "code": failure.get("code"), "message": failure.get("message", ""),
-                "members": len(opened)}
-
     def close_tickets(self, store, tickets, *, reason: str) -> dict:
-        """Close several positions of this project at market through ONE connection (a basket reaching its target)."""
+        """Close several positions of this project at market through ONE connection (a grid cycle closing as a whole)."""
         mt5, _ = self._connect()
         try:
             wanted = set(int(t) for t in tickets)
@@ -297,7 +251,7 @@ class Executor:
                 else:
                     failed += 1
             missing = len(wanted) - sent - failed
-            store.journal.log("autopilot.basket_close", reason[:60], {"requested": len(wanted), "sent": sent,
+            store.journal.log("autopilot.group_close", reason[:60], {"requested": len(wanted), "sent": sent,
                                                                       "failed": failed, "not_open": missing})
             return {"status": "sent" if failed == 0 else "partial", "sent": sent, "failed": failed, "not_open": missing}
         finally:
@@ -327,7 +281,7 @@ class Executor:
             if not getattr(info, "visible", False):
                 mt5.symbol_select(symbol, True)
             mine = self._ours(mt5)
-            members = set(basket["tickets"]) if basket else set()  # positions of the basket being opened are not "in the way"
+            members = set(basket["tickets"]) if basket else set()  # the positions of the grid cycle being built are not "in the way"
             if any(p.symbol == symbol and getattr(p, "ticket", None) not in members for p in mine):
                 raise Refused("position_open", f"A position of the project is already open on {symbol}")
             offset = offset_hours * 3600
@@ -367,10 +321,7 @@ class Executor:
                                     float(risk.get("commission_per_lot", 0.0)), slippage_ticks)
             fixed = risk.get("fixed_lot")
             if basket and basket.get("member_lot"):
-                fixed = basket["member_lot"]  # the basket's own setting: this lot for every member, no splitting
-            elif basket:  # the basket carries the risk (or fixed lot) of one position, split between its members
-                fixed = fixed / basket["n"] if fixed else fixed
-                limits = replace(limits, risk_per_trade=limits.risk_per_trade / basket["n"])
+                fixed = basket["member_lot"]  # a grid position: the cycle's own lot, whatever the general risk setting
             # Spreads live on very different price scales: 0 means automatic, a spread of at most 20% of the stop.
             ceiling = limits.max_spread if limits.max_spread > 0 else AUTO_SPREAD_SHARE * distance
             effective = replace(limits, max_spread=ceiling)

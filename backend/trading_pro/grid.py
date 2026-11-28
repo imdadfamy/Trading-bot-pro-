@@ -31,7 +31,11 @@ DEFAULT_GRID = {
     "sim_steps": [1.0, 2.0],     # extra simulated grids with these steps (x ATR) beside the main one
     "sim_coin": True,            # and a simulated grid whose direction is a coin flip (does the direction matter?)
     "value_per_unit": {"XAUUSD": 100.0},  # money per price unit per lot, used by the simulation (the broker's own value is used live)
+    # Per instrument (anything left out follows the settings above): fixed_lot, step_atr, positions, window_start, window_end, hard_close,
+    # all_days (true = every day, for a market that never closes such as the synthetic indices).
+    "per_symbol": {},
 }
+SYMBOL_KEYS = ("fixed_lot", "step_atr", "positions", "window_start", "window_end", "hard_close", "all_days")
 NUMBER_LIMITS = {
     "positions": (2, 10), "step_atr": (0.3, 10), "close_min_positions": (1, 10), "min_gain_pct": (0, 0.05), "min_gain_usd": (0, 100000),
     "day_target_pct": (0.0001, 1), "day_target_usd": (1, 10_000_000), "max_day_loss_pct": (0.01, 1), "stop_global_pct": (0.01, 1),
@@ -72,10 +76,37 @@ def grid_error(item) -> str | None:
     steps = item.get("sim_steps", [])
     if not isinstance(steps, list) or len(steps) > 3 or any(not _is_number(s) or not 0.3 <= s <= 10 for s in steps):
         return "grid.sim_steps must be at most 3 steps between 0.3 and 10 (x ATR)"
+    own = item.get("per_symbol", {})
+    if not isinstance(own, dict) or len(own) > 12:
+        return "grid.per_symbol must map at most 12 instrument names to their own settings"
+    for name, spec in own.items():
+        if not isinstance(name, str) or not 1 <= len(name) <= 60 or not isinstance(spec, dict) or set(spec) - set(SYMBOL_KEYS):
+            return "grid.per_symbol must map instrument names to " + ", ".join(SYMBOL_KEYS)
+        for key in ("fixed_lot", "step_atr", "positions"):
+            if spec.get(key) is not None and not (_is_number(spec[key]) and NUMBER_LIMITS[key][0] <= spec[key] <= NUMBER_LIMITS[key][1]):
+                return f"grid.per_symbol.{key} must be between {NUMBER_LIMITS[key][0]} and {NUMBER_LIMITS[key][1]}"
+        for key in TIME_KEYS:
+            if spec.get(key) is not None and not (isinstance(spec[key], str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", spec[key])):
+                return f"grid.per_symbol.{key} must be a time such as 09:00"
+        if spec.get("all_days") is not None and not isinstance(spec["all_days"], bool):
+            return "grid.per_symbol.all_days must be true or false"
     values = item.get("value_per_unit", {})
     if not isinstance(values, dict) or len(values) > 12 or any(not isinstance(k, str) or not _is_number(v) or not 0 < v <= 1_000_000 for k, v in values.items()):
         return "grid.value_per_unit must map instrument names to a positive value"
     return None
+
+
+def for_symbol(grid: dict, symbol: str) -> dict:
+    """The grid settings that apply to ONE instrument: the general ones, adjusted by what was chosen for it."""
+    spec = (grid.get("per_symbol") or {}).get(symbol) or {}
+    out = {key: value for key, value in grid.items() if key != "per_symbol"}
+    for key in ("fixed_lot", "step_atr", "positions", "window_start", "window_end", "hard_close"):
+        if spec.get(key) is not None:
+            out[key] = spec[key]
+    if spec.get("all_days"):
+        out["days"] = list(range(7))
+    out["close_min_positions"] = min(out["close_min_positions"], out["positions"])
+    return out
 
 
 # ---------------------------------------------------------------- time: Paris, winter and summer

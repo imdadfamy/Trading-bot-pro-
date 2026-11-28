@@ -124,6 +124,30 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                     return self._json(409, {"error": str(exc)})
                 except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
                     return self._json(400, {"error": str(exc)})
+            if urlsplit(self.path).path == "/autopilot/grid":
+                from . import autopilot
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if size <= 0 or size > 1024:
+                        return self._json(413, {"error": "Invalid request size"})
+                    body = json.loads(self.rfile.read(size))
+                    action, author = body.get("action"), self.headers.get("X-Operator-Name", "local-operator")
+                    if action not in ("start", "stop", "stop_close"):
+                        return self._json(400, {"error": "action must be start, stop or stop_close"})
+                    if action == "start":
+                        if body.get("confirm") != autopilot.GRID_PHRASE:
+                            return self._json(409, {"error": f"Confirmation phrase missing or wrong. Type exactly: {autopilot.GRID_PHRASE}"})
+                        if runner is None or runner.autopilot.executor is None:
+                            return self._json(409, {"error": "The MT5 execution bridge is unavailable in this process"})
+                        if not autopilot.get_config(service.store)["grid"]["symbols"]:
+                            return self._json(409, {"error": "Choose at least one instrument for the grid in the settings first"})
+                    autopilot.set_config(service.store, {"grid": {"enabled": action == "start"}}, author=author)
+                    if action == "stop_close":  # the cycle that is open is closed at market by the pilot's next pass
+                        service.store.state_set("grid:close_request", json.dumps({"author": author}))
+                    service.store.journal.log("autopilot.grid_switched", "global", {"action": action, "author": author})
+                    return self._json(200, {"action": action, "status": autopilot.status(service.store)})
+                except (PermissionError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+                    return self._json(400, {"error": str(exc)})
             if urlsplit(self.path).path == "/experiments":
                 try:
                     size = int(self.headers.get("Content-Length", "0"))

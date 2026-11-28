@@ -63,6 +63,7 @@ class GridEngine:
                 self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
 
     def _symbol(self, symbol, config, grid) -> None:
+        grid = G.for_symbol(grid, symbol)  # this instrument's own lot, step and window, when it has them
         now = self.pilot.clock()
         sess = G.session(now, grid)
         if self.pilot.executor is not None and (grid["enabled"] or self._get(f"grid:real:{symbol}")):
@@ -184,7 +185,14 @@ class GridEngine:
         return out
 
     def _sims(self, symbol, config, grid, now) -> None:
-        per_unit = grid["value_per_unit"].get(symbol)
+        per_unit = grid["value_per_unit"].get(symbol) or self._get(f"grid:vpu:{symbol}")
+        if not per_unit and self.pilot.executor is not None:  # the broker knows the money per price unit: read it once and keep it
+            try:
+                with self.pilot._lock:
+                    per_unit = self.pilot.executor.grid_view(symbol, self.pilot.offset_hours)["vpu"]
+                self._put(f"grid:vpu:{symbol}", per_unit)
+            except Exception:  # noqa: BLE001
+                return
         if not per_unit:
             return
         try:
@@ -290,6 +298,13 @@ class GridEngine:
     def _follow_real(self, symbol, config, grid, sess, now, state, view, day, halt, mode_ok) -> None:
         store, pilot = self.store, self.pilot
         live, booked = self._members(state, view)
+        request = self._get("grid:close_request")
+        if request and live:  # the operator asked, with the button, to close the cycle now
+            self._put("grid:close_request", None)
+            self._close_real(symbol, state, live, "fermé à la main", round(sum(p["profit"] for p in live), 2))
+            if not any(o.get("basket_id") == state["id"] for o in store.open_orders()):
+                self._finish_real(symbol, grid, state, day, now)
+            return
         if not live:
             if booked:  # closed at the broker but not booked yet: book them now, then finish
                 pilot.reconcile_orders()
@@ -450,7 +465,7 @@ def grid_status(store, config: dict) -> dict:
         day = store.state_get(f"grid:day:real:{symbol}")
         if day:
             out["day"][symbol] = json.loads(day)
-        for name, _, _ in GridEngine.variants(grid):
+        for name, _, _ in GridEngine.variants(G.for_symbol(grid, symbol)):
             sim = store.state_get(f"grid:sim:{symbol}:{name}")
             if sim:
                 state = json.loads(sim)

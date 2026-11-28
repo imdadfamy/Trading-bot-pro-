@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from math import sqrt
 from statistics import NormalDist, mean, stdev
 
-from .autopilot_stats import MIN_SAMPLE, basket_performance, exit_performance, grid_performance, summarize
+from .autopilot_stats import MIN_SAMPLE, exit_performance, grid_performance, summarize
 from .store import ResearchStore
 
 COIN = "random:coin"
@@ -60,8 +60,8 @@ def _health(store: ResearchStore, since: str, until: str) -> dict:
             errors[message] = errors.get(message, 0) + 1
         incidents = {r["kind"]: r["n"] for r in db.execute(
             "SELECT kind, COUNT(*) AS n FROM audit WHERE at>=? AND at<? AND kind IN ("
-            "'autopilot.basket_cancelled','autopilot.basket_partial','autopilot.order_uncertain','autopilot.position_unprotected',"
-            "'autopilot.order_refused','autopilot.basket_opened','autopilot.basket_target') GROUP BY kind", (since, until))}
+            "'autopilot.grid_refused','autopilot.order_uncertain','autopilot.position_unprotected',"
+            "'autopilot.order_refused','autopilot.grid_started','autopilot.grid_close','autopilot.grid_day_done') GROUP BY kind", (since, until))}
         failed = db.execute("SELECT COUNT(*) FROM decisions WHERE status='model_failed' AND at>=? AND at<?", (since, until)).fetchone()[0]
         scored = db.execute("SELECT COUNT(*) FROM decisions WHERE arm='forced:director' AND at>=? AND at<?", (since, until)).fetchone()[0]
         alerts = {r["kind"]: r["n"] for r in db.execute("SELECT kind, COUNT(*) AS n FROM alerts WHERE at>=? AND at<? GROUP BY kind", (since, until))}
@@ -149,14 +149,14 @@ def _real(store: ResearchStore, since: str, until: str) -> dict:
         reasons = {r["close_reason"]: {"n": r["n"], "net": r["net"]} for r in db.execute(
             "SELECT close_reason, COUNT(*) AS n, ROUND(SUM(profit),2) AS net FROM auto_orders "
             "WHERE state='closed' AND basket_id IS NULL AND opened_at>=? AND opened_at<? GROUP BY close_reason", (since, until))}
-        baskets = [dict(r) for r in db.execute(
+        groups = [dict(r) for r in db.execute(
             "SELECT substr(basket_id,1,8) AS id, symbol, COUNT(*) AS members, MIN(opened_at) AS opened, MAX(closed_at) AS closed, "
             "ROUND(SUM(profit),2) AS profit, GROUP_CONCAT(DISTINCT close_reason) AS reason FROM auto_orders "
             "WHERE basket_id IS NOT NULL AND state='closed' AND opened_at>=? AND opened_at<? GROUP BY basket_id ORDER BY opened", (since, until))]
-    basket_total = round(sum(b["profit"] or 0 for b in baskets), 2)
+    groups_total = round(sum(b["profit"] or 0 for b in groups), 2)
     return {"single_orders": singles, "single_net": round(sum(s["net"] or 0 for s in singles), 2),
-            "single_close_reasons": reasons, "baskets": baskets, "baskets_net": basket_total,
-            "baskets_lost": sum(1 for b in baskets if (b["profit"] or 0) < -20)}
+            "single_close_reasons": reasons, "groups": groups, "groups_net": groups_total,
+            "groups_lost": sum(1 for b in groups if (b["profit"] or 0) < -20)}
 
 
 def _verdicts(instruments: dict, skills: dict, exits: dict) -> dict:
@@ -219,7 +219,7 @@ def build_report(store: ResearchStore, *, days: int = 7, now: datetime | None = 
               "health": _health(store, since, until), "costs": _costs(store, since, until, days),
               "instruments": instruments, "skills": skills, "exit_study": exits,
               "exit_study_by_symbol": {s: v for s, v in exits_by_symbol.items() if v["arms"]},
-              "baskets_simulated": basket_performance(store, since=since, until=until), "real": _real(store, since, until),
+              "real": _real(store, since, until),
               "grid": grid_performance(store, since=since, until=until)}
     report["verdicts"] = _verdicts(instruments, skills, exits)
     report["reading_guide"] = ("R = gain ou perte en multiple du stop initial, après écart d'achat-vente. Chaque comparaison est faite "
@@ -281,12 +281,8 @@ def render_markdown(report: dict) -> str:
     r = report["real"]
     lines += ["", "## Ordres réels sur le compte démo", "",
               f"- Ordres simples fermés : {sum(s['n'] for s in r['single_orders'])}, résultat net {_n(r['single_net'])} $.",
-              f"- Paniers fermés : {len(r['baskets'])}, résultat net {_n(r['baskets_net'])} $, dont {r['baskets_lost']} perdants.",
+              f"- Cycles de grille réels fermés : {len(r['groups'])}, résultat net {_n(r['groups_net'])} $, dont {r['groups_lost']} en perte de plus de 20 $.",
               f"- Fermetures des ordres simples : " + (", ".join(f"{k} {x['n']} ({_n(x['net'])} $)" for k, x in r["single_close_reasons"].items()) or "aucune")]
-    bs = report["baskets_simulated"]["arms"]
-    for arm, b in bs.items():
-        lines.append(f"- Panier simulé {b['arm']} : {b['trades']} paniers, {_n(b['usd_mean'])} $ par panier (objectif {b['ended_on']['target']}, "
-                     f"stop {b['ended_on']['stop']}, délai {b['ended_on']['timeout']}).")
     groups = report.get("grid", {}).get("groups", {})
     if groups:
         lines += ["", "## Grille (cycles enchaînés)", "", "| Version | Cycles | Gagnants | Résultat net ($) | Moyenne ($) | Pire cycle ($) | Fins |", "|---|---|---|---|---|---|---|"]

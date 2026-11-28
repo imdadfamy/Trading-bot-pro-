@@ -154,7 +154,7 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 autopilot.set_config(store, {"grid": {"stop_global_pct": 5}}, author="t")
             # the other methods' settings are untouched by the grid's
-            self.assertEqual(autopilot.get_config(store)["basket"]["positions"], 20)
+            self.assertNotIn("basket", autopilot.get_config(store))             # the basket mode no longer exists
 
 
 class Calm:
@@ -526,6 +526,132 @@ class StatsAndViewTests(unittest.TestCase):
             self.assertEqual(len(view), 1)
             self.assertEqual((view[0]["basket"]["members"], view[0]["basket"]["grid"], round(view[0]["volume"], 2)), (2, True, 0.2))
             self.assertEqual(service.read("/autopilot/performance", {})["grid"]["groups"]["real"]["cycles"], 2)
+
+
+class PerInstrumentTests(unittest.TestCase):
+    def test_an_instrument_can_have_its_own_lot_step_positions_and_window(self):
+        grid = {**G.DEFAULT_GRID, "per_symbol": {"Volatility 10 Index": {"fixed_lot": 5.0, "step_atr": 2.5, "positions": 3,
+                                                                             "window_start": "00:00", "window_end": "23:59",
+                                                                             "hard_close": "23:59", "all_days": True}}}
+        gold = G.for_symbol(grid, "XAUUSD")
+        self.assertEqual((gold["positions"], gold["step_atr"], gold["fixed_lot"], gold["window_end"]), (5, 1.5, None, "09:00"))
+        own = G.for_symbol(grid, "Volatility 10 Index")
+        self.assertEqual((own["positions"], own["step_atr"], own["fixed_lot"], own["window_end"], own["days"]),
+                         (3, 2.5, 5.0, "23:59", list(range(7))))
+        self.assertEqual(own["close_min_positions"], 3)                     # never more than the instrument's own maximum
+        self.assertNotIn("per_symbol", own)
+        saturday_noon = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+        self.assertFalse(G.session(saturday_noon, gold)["allow_new"])       # gold: weekdays, the Asian window
+        self.assertTrue(G.session(saturday_noon, own)["allow_new"])         # a synthetic index: any day, all day
+        self.assertEqual(G.lot_for(10000, own), 5.0)
+
+    def test_the_instrument_settings_are_validated(self):
+        self.assertIsNone(G.grid_error({"per_symbol": {"Boom 500 Index": {"fixed_lot": 1, "all_days": True, "window_start": "00:00"}}}))
+        for bad in ({"X": {"fixed_lot": 0}}, {"X": {"step_atr": 50}}, {"X": {"positions": 1}}, {"X": {"window_end": "9"}},
+                    {"X": {"all_days": "yes"}}, {"X": {"unknown": 1}}, {"X": 3}, [1]):
+            self.assertIsNotNone(G.grid_error({"per_symbol": bad}), bad)
+
+    def test_another_instrument_is_simulated_with_the_value_per_unit_read_from_the_broker(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        symbol = "Volatility 10 Index"
+        slow = base.rising(symbol, end=at(2, 3, 0), n=120)
+        clock = {"now": at(2, 3, 0)}
+        store, pilot, _ = base.build(folder.name, {symbol: slow}, base.FakeProvider(), calendar=lambda: Calm(), clock=lambda: clock["now"])
+        broker = FakeBroker(store)
+        pilot.executor = broker
+        m1 = []
+        pilot.fetch = lambda s, timeframe, count: ((m1 if timeframe == "M1" else slow)[-count:], {})
+        autopilot.set_config(store, {"model_variants": ["forced"], "grid": {
+            "symbols": [symbol], "positions": 2, "close_min_positions": 2, "sim_steps": [], "sim_coin": False,
+            "per_symbol": {symbol: {"fixed_lot": 0.5, "window_start": "00:00", "window_end": "23:59", "hard_close": "23:59", "all_days": True}}}}, author="t")
+        engine = pilot.grid_engine()
+        m1[:] = m1_bars(symbol, at(2, 3, 0), [100.0] * 3)
+        clock["now"] = m1[-1].closed_at + timedelta(seconds=10)
+        engine.tick()
+        self.assertEqual(json.loads(store.state_get(f"grid:vpu:{symbol}")), 100.0)   # read once from the broker and kept
+        state = json.loads(store.state_get(f"grid:sim:{symbol}:x1.5"))
+        self.assertEqual(state["cycle"]["lot"], 0.5)                                  # this instrument's own lot, not the gold table
+
+
+class SwitchTests(unittest.TestCase):
+    def call(self, cls, method, path, body=b"", key=None):
+        import io
+        from email.message import Message
+        handler = cls.__new__(cls)
+        headers = Message()
+        headers["Content-Length"] = str(len(body))
+        if key:
+            headers["X-Operator-Key"] = key
+        handler.wfile, handler.rfile = io.BytesIO(), io.BytesIO(body)
+        handler.request_version, handler.requestline = "HTTP/1.1", f"{method} {path} HTTP/1.1"
+        handler.command, handler.path, handler.headers = method, path, headers
+        getattr(handler, f"do_{method}")()
+        head, payload = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), json.loads(payload)
+
+    def test_the_grid_has_its_own_switch_that_needs_the_key_the_phrase_and_the_execution_bridge(self):
+        from pathlib import Path
+        from trading_pro.server import handler_factory
+        from trading_pro.service import Service
+        with tempfile.TemporaryDirectory() as temp:
+            service = Service(str(Path(temp) / "db.sqlite"))
+
+            class Runner:
+                autopilot = NS(executor=object())
+
+                def start(self):
+                    pass
+            cls = handler_factory(service, "secret-key", Runner())
+            start = b'{"action":"start","confirm":"ACTIVER LA GRILLE DEMO"}'
+            self.assertEqual(self.call(cls, "POST", "/autopilot/grid", start)[0], 403)                     # no operator key
+            self.assertFalse(autopilot.get_config(service.store)["grid"]["enabled"])
+            self.assertEqual(self.call(cls, "POST", "/autopilot/grid", b'{"action":"start"}', key="secret-key")[0], 409)  # no phrase
+            self.assertEqual(self.call(cls, "POST", "/autopilot/grid", b'{"action":"fly"}', key="secret-key")[0], 400)
+            code, payload = self.call(cls, "POST", "/autopilot/grid", start, key="secret-key")
+            self.assertEqual((code, payload["action"], payload["status"]["grid"]["enabled"]), (200, "start", True))
+            self.assertTrue(autopilot.get_config(service.store)["grid"]["enabled"])
+            code, payload = self.call(cls, "POST", "/autopilot/grid", b'{"action":"stop"}', key="secret-key")   # stopping needs no phrase
+            self.assertEqual((code, payload["status"]["grid"]["enabled"]), (200, False))
+            self.assertFalse(service.store.state_get("grid:close_request"))
+            self.call(cls, "POST", "/autopilot/grid", start, key="secret-key")
+            self.call(cls, "POST", "/autopilot/grid", b'{"action":"stop_close"}', key="secret-key")
+            self.assertFalse(autopilot.get_config(service.store)["grid"]["enabled"])
+            self.assertTrue(service.store.state_get("grid:close_request"))                                 # the cycle will be closed
+            self.assertIn("autopilot.grid_switched", [e["kind"] for e in service.store.journal.events(20)])
+            # without an execution bridge the real grid cannot be started
+            cls = handler_factory(service, "secret-key", NS(autopilot=NS(executor=None), start=lambda: None))
+            self.assertEqual(self.call(cls, "POST", "/autopilot/grid", start, key="secret-key")[0], 409)
+            autopilot.set_config(service.store, {"grid": {"symbols": []}}, author="t")
+            cls = handler_factory(service, "secret-key", Runner())
+            self.assertEqual(self.call(cls, "POST", "/autopilot/grid", start, key="secret-key")[0], 409)  # no instrument chosen
+
+
+class CloseRequestTests(RealGridTests):
+    def test_the_button_closes_the_open_cycle_and_the_grid_does_not_restart(self):
+        self.tick()
+        self.assertEqual(self.state()["sent"], 1)
+        self.store.state_set("grid:close_request", json.dumps({"author": "t"}))
+        autopilot.set_config(self.store, {"grid": {"enabled": False}}, author="t")      # what the "stop and close" button does
+        self.tick()
+        self.assertEqual(self.broker.closed[-1][1], "grid fermé à la main")
+        self.assertIsNone(self.state())
+        self.assertEqual(self.store.grid_cycles(kind="real")[0]["reason"], "fermé à la main")
+        self.assertFalse(self.store.state_get("grid:close_request"))
+        self.tick(seconds=120)
+        self.assertIsNone(self.state())                                                  # switched off: no new cycle
+
+    def test_stopping_without_closing_lets_the_open_cycle_end_by_itself(self):
+        self.tick()
+        autopilot.set_config(self.store, {"grid": {"enabled": False}}, author="t")
+        self.broker.reprice(4000.0 - self.step * 1.5)                                    # a step down would add a position ...
+        self.tick()
+        self.assertEqual(self.state()["sent"], 1)                                        # ... but a stopped grid adds nothing
+        self.broker.reprice(4000.0 + 3.0)
+        autopilot.set_config(self.store, {"grid": {"close_min_positions": 1}}, author="t")
+        self.tick()
+        self.assertIsNone(self.state())                                                  # and the cycle closes at gain by itself
+        self.assertEqual(self.broker.closed[-1][1], "grid objectif du cycle")
 
 
 class ExecutorViewTests(ex.Base):

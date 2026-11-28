@@ -84,7 +84,6 @@ function friendly(error) {
   if (text.startsWith("model_variants")) return "Variantes d'analystes refusées : choisis parmi skills, forced, plainforced, plain, sans doublon.";
   if (text.startsWith("traded_symbols")) return "Instruments tradés refusés : une liste de noms d'instruments.";
   if (text.startsWith("instrument_risk")) return "Risque ou lot par instrument refusé : le risque d'un ordre simple va de 0,05 % à 5 % du capital et le lot doit être positif.";
-  if (text.startsWith("basket")) return "Réglage du panier refusé : le nombre de positions doit être entre 2 et 50, le gain cible entre 1 et 100 000 $, et les instruments une liste de noms.";
   if (text.includes("Confirmation phrase")) return "Phrase de confirmation absente ou fausse : recopie-la exactement.";
   return text;
 }
@@ -300,10 +299,15 @@ function pilotCard(pilot) {
 }
 const DEMO_PHRASE = "ACTIVER LES ORDRES AUTOMATIQUES DEMO";
 const CLOSE_PHRASE = "FERMER TOUTES LES POSITIONS DEMO";
+const GRID_PHRASE = "ACTIVER LA GRILLE DEMO";
 function openPilotDialog(target) {
   pilotTarget = target;
-  const titles = { observe: "Activer les agents (observation)", off: "Désactiver les agents", demo_auto: "Activer les ordres automatiques en démo", close_all: "Fermer toutes les positions" };
+  const titles = { observe: "Activer les agents (observation)", off: "Désactiver les agents", demo_auto: "Activer les ordres automatiques en démo", close_all: "Fermer toutes les positions",
+    grid_start: "Démarrer la grille réelle (compte démo)", grid_stop: "Arrêter la grille", grid_stop_close: "Arrêter la grille et fermer le cycle maintenant" };
   const texts = {
+    grid_start: "La grille enverra elle-même des ordres sur le compte DÉMO : un cycle de positions dans le sens choisi par le directeur, des positions ajoutées quand le prix s'éloigne, tout fermé quand le total est en gain, puis un nouveau cycle aussitôt, dans la fenêtre horaire des réglages, jusqu'à l'objectif ou à la perte du jour. Chaque position porte un stop d'urgence chez le courtier. Les ordres automatiques doivent être activés et « Trading algo » allumé. Aucun argent réel.",
+    grid_stop: "Plus aucun nouveau cycle ni aucune nouvelle position. Un cycle déjà ouvert continue : il se ferme tout seul au gain, au stop global, à la fin de session ou avant une annonce, et ses positions gardent leur stop d'urgence chez le courtier.",
+    grid_stop_close: "Plus aucun nouveau cycle, et le cycle ouvert est fermé au prix du marché au prochain passage du pilote (quelques secondes), avec son gain ou sa perte du moment.",
     observe: "Les agents analyseront chaque nouvelle bougie en continu, jour et nuit, sans envoyer aucun ordre. Si des ordres automatiques étaient actifs, ils s'arrêtent : les positions déjà ouvertes gardent leur stop et leur objectif chez le courtier.",
     off: "Les agents s'arrêtent après le cycle en cours. Si des ordres automatiques étaient actifs, les nouvelles entrées s'arrêtent aussi ; les positions ouvertes gardent leur stop et leur objectif chez le courtier et restent suivies.",
     close_all: "Toutes les positions ouvertes par les agents sont fermées au prix du marché, avec leur gain ou leur perte du moment. L'arrêt des nouvelles entrées est ensuite activé pour que rien ne se rouvre aussitôt ; il se lève avec « Reprendre les ordres ». Les positions que tu as ouvertes toi-même ne sont pas touchées.",
@@ -312,11 +316,37 @@ function openPilotDialog(target) {
   document.getElementById("pilot-title").textContent = titles[target];
   document.getElementById("pilot-text").textContent = texts[target];
   const phrase = document.getElementById("pilot-phrase-label");
-  phrase.hidden = target !== "demo_auto" && target !== "close_all";
-  document.getElementById("pilot-phrase-hint").textContent = target === "close_all" ? CLOSE_PHRASE : DEMO_PHRASE;
+  phrase.hidden = !["demo_auto", "close_all", "grid_start"].includes(target);
+  document.getElementById("pilot-phrase-hint").textContent = target === "close_all" ? CLOSE_PHRASE : target === "grid_start" ? GRID_PHRASE : DEMO_PHRASE;
   document.getElementById("pilot-phrase").value = "";
   document.getElementById("pilot-message").textContent = "";
   document.getElementById("pilot-dialog").showModal();
+}
+function gridCard(pilot) {
+  const g = pilot.grid || {}, cfg = (pilot.config || {}).grid || {};
+  const on = !!g.enabled, auto = pilot.mode === "demo_auto";
+  const panel = card("Grille (cycles enchaînés)");
+  const strip = node("div", "pilot-strip");
+  append(strip, node("span", `chip ${on ? "buy" : ""}`, on ? "GRILLE RÉELLE ACTIVE" : "GRILLE RÉELLE ARRÊTÉE"), node("span", "sub", `· simulation ${g.simulate ? "active" : "arrêtée"} · instruments : ${(g.symbols || []).join(", ") || "aucun"} · fenêtre ${cfg.window_start || "01:00"}–${cfg.window_end || "09:00"} (heure de Paris)`));
+  append(panel, strip);
+  const lines = [];
+  Object.entries(g.real || {}).forEach(([symbol, c]) => lines.push(`${symbol} : cycle ouvert, ${c.side === "BUY" ? "achats" : "ventes"}, ${c.sent} position${c.sent > 1 ? "s" : ""} ouverte${c.sent > 1 ? "s" : ""}, pas ${num(c.step)}, lot ${num(c.lot)} par position${c.closing ? ` · fermeture en cours (${c.closing})` : ""}`));
+  Object.entries(g.day || {}).forEach(([symbol, d]) => lines.push(`${symbol}, ${d.date} : ${signed(d.realised)} $ sur ${d.cycles} cycle${d.cycles > 1 ? "s" : ""}${d.done ? ` · arrêtée pour la journée (${d.done})` : ""}`));
+  append(panel, info(on && !auto ? "La grille réelle est allumée mais les ordres automatiques en démo ne le sont pas : aucun cycle ne démarre tant que tu ne les actives pas ci-dessus."
+    : lines.length ? lines.join("  ·  ") : on ? "Aucun cycle ouvert pour le moment : le prochain démarre dans la fenêtre horaire, après l'analyse du directeur." : "La grille réelle n'enverra aucun ordre tant que tu ne l'as pas démarrée. La grille simulée, elle, tourne sans ordre et alimente la page Agents IA."));
+  const actions = node("div", "pilot-actions");
+  const start = node("button", on ? "danger" : "", on ? "Arrêter la grille (le cycle en cours se termine seul)" : "Démarrer la grille réelle (compte démo)");
+  start.type = "button"; start.disabled = !pilot.demo_auto_available;
+  start.addEventListener("click", () => openPilotDialog(on ? "grid_stop" : "grid_start"));
+  append(actions, start);
+  if (Object.keys(g.real || {}).length) {
+    const closeNow = node("button", "danger", "Arrêter la grille et fermer le cycle maintenant");
+    closeNow.type = "button";
+    closeNow.addEventListener("click", () => openPilotDialog("grid_stop_close"));
+    append(actions, closeNow);
+  }
+  append(panel, actions);
+  return panel;
 }
 function perfBadge(item) {
   if (item.significantly_positive) return "RÉSULTAT SIGNIFICATIF";
@@ -373,17 +403,6 @@ function performanceCards(perf) {
       `${g.cycles} cycle${g.cycles > 1 ? "s" : ""} · ${g.wins} gagnant${g.wins > 1 ? "s" : ""} · résultat net ${signed(g.pnl)} $ · moyenne ${signed(g.mean)} $ · meilleur ${signed(g.best)} $ · pire ${signed(g.worst)} $ · ${g.mean_positions} positions en moyenne · fins : ${Object.entries(g.reasons).map(([k, v]) => `${k} ${v}`).join(", ")}`,
       g.small_sample ? "TROP PEU DE DONNÉES" : g.pnl > 0 ? "GAIN" : "PERTE"])));
     out.push(gridCard);
-  }
-  const basketArms = Object.entries((perf.basket || {}).arms || {});
-  if (basketArms.length) {
-    const basketCard = card("Panier en simulation contre position seule");
-    append(basketCard, info("Chaque avis d'achat ou de vente d'une méthode d'exécution ouvre aussi, sur les vraies bougies, un panier de positions identiques (mêmes stop et objectif que la position seule) qui se ferme en bloc quand son gain atteint la cible en dollars. Un seul panier à la fois par instrument. Le risque total du panier est celui d'une position. Simulation : aucun ordre."));
-    basketArms.forEach(([name, b]) => { const p = b.paired || {};
-      append(basketCard, row([`${armName(b.arm)} · panier de ${b.positions ?? "?"} à +${num(b.target_usd)} $`,
-        `${b.trades} panier${b.trades > 1 ? "s" : ""} fermé${b.trades > 1 ? "s" : ""} (cible ${b.ended_on.target} · stop ${b.ended_on.stop} · délai ${b.ended_on.timeout}) · R moyen ${num(b.mean_r)} · ${num(b.usd_mean)} $ par panier · total ${num(b.usd_total)} $${b.still_open ? ` · ${b.still_open} en cours` : ""}` +
-        (p.n ? ` · même décision, position seule : R moyen ${num(p.mean_r_single)} contre panier ${num(p.mean_r_basket)} (${p.n} paires)${p.difference_interval ? ` · écart ${num(p.difference)} [${num(p.difference_interval[0])} ; ${num(p.difference_interval[1])}]` : ""}` : ""),
-        p.clearly_helps ? "LE PANIER FAIT MIEUX" : p.clearly_hurts ? "LE PANIER FAIT PIRE" : (p.underpowered || b.small_sample) ? "TROP PEU DE DONNÉES" : "INDISTINGUABLE"])); });
-    out.push(basketCard);
   }
   const dir = perf.direction || { arms: {}, forced_vs_random: {}, observations: 0 };
   const direction = card("Qualité de la direction à horizon fixe");
@@ -451,7 +470,7 @@ function positionsCard(data) {
   const panel = card("Positions ouvertes");
   const head = node("div", "pos-head");
   const total = typeof data.floating_profit === "number" ? `${signed(data.floating_profit)} $` : "—";
-  const left = node("div"); append(left, node("div", `big ${tone(data.floating_profit)}`, list.length ? `${positionCount(list)} position${positionCount(list) > 1 ? "s" : ""}${list.some(p => p.basket) ? ` dont ${list.filter(p => p.basket).length} panier${list.filter(p => p.basket).length > 1 ? "s" : ""}` : ""} · ${total}` : "Aucune position ouverte"),
+  const left = node("div"); append(left, node("div", `big ${tone(data.floating_profit)}`, list.length ? `${positionCount(list)} position${positionCount(list) > 1 ? "s" : ""}${list.some(p => p.basket) ? ` dont ${list.filter(p => p.basket).length} grille${list.filter(p => p.basket).length > 1 ? "s" : ""}` : ""} · ${total}` : "Aucune position ouverte"),
     node("div", "sub", list.length ? "Résultat en cours (non encore réalisé), lu chez le courtier toutes les 10 secondes. Chaque position a son stop et son objectif chez le courtier." : "Les ordres automatiques apparaissent ici dès qu'ils sont pris."));
   const close = node("button", "danger wide", data.close_requested ? "Fermeture en cours…" : "Fermer toutes les positions");
   close.type = "button"; close.disabled = !list.length || !!data.close_requested;
@@ -493,6 +512,7 @@ async function dashboard(sequence) {
     tile("Agents", working ? (pilot.mode === "demo_auto" ? "ORDRES" : "AU TRAVAIL") : "ARRÊTÉS", working ? `${pilot.cycles} cycles · ${pilot.decisions_today} décisions aujourd'hui` : "activez-les ci-dessous", working ? "gain" : "idle"));
   append(content, tiles);
   if (pilot) append(content, pilotCard(pilot));
+  if (pilot && pilot.grid) append(content, gridCard(pilot));
   append(content, positionsCard(positions));
   const instruments = overview.instruments || [];
   const pick = symbol => { chartSymbol = symbol; render("Command Center"); };
@@ -595,7 +615,7 @@ function reportPage(data) {
     row(["Erreurs",Object.keys(h.errors).length?Object.entries(h.errors).map(([m,n])=>`${m} ×${n}`).join(" · "):"aucune",""]),
     row(["Coût de l'IA",`${num(c.total_usd)} $ sur la période · ${num(c.per_day_usd)} $ par jour · ${c.calls} appels`,""]),
     row(["Ordres simples réels",`${r.single_orders.reduce((n,s)=>n+s.n,0)} fermés · résultat net ${signed(r.single_net)} $`,""]),
-    row(["Paniers réels",`${r.baskets.length} fermés · résultat net ${signed(r.baskets_net)} $ · ${r.baskets_lost} perdant${r.baskets_lost>1?"s":""}`,""]));
+    row(["Cycles de grille réels",`${r.groups.length} fermés · résultat net ${signed(r.groups_net)} $ · ${r.groups_lost} en perte de plus de 20 $`,""]));
   append(content,health);
   const detail=card("Rapport détaillé");
   append(detail,info(data.reading_guide));
@@ -655,34 +675,12 @@ function settingsPage() {
     const tradeBox=node("div","symbol-checks");append(tradeBox,node("div","label","Instruments sur lesquels des ordres peuvent partir (les autres sont analysés et simulés seulement)"));
     const tradeList=node("div","pick");const tradedNow=new Set(cfg.traded_symbols==null?[...analysed]:cfg.traded_symbols);
     const tradeChecks=known.map(name=>{const l=node("label","check");const c=node("input");c.type="checkbox";c.checked=tradedNow.has(name);c.dataset.symbol=name;append(l,c,node("span","",name));append(tradeList,l);return c;});
-    append(tradeBox,tradeList,node("small","","Décocher un instrument ici ne l'empêche pas d'être analysé : les données continuent de s'accumuler, mais aucun ordre réel ni panier n'y part."));append(pilotForm,tradeBox);
+    append(tradeBox,tradeList,node("small","","Décocher un instrument ici ne l'empêche pas d'être analysé : les données continuent de s'accumuler, mais aucun ordre réel simple n'y part (la grille a sa propre liste d'instruments)."));append(pilotForm,tradeBox);
     for(const [field,label,type] of [["timeframe","Durée des bougies (M1, M5, M15, M30, H1)","text"],["model_variants","Variantes d'analystes consultées (skills, forced, plainforced, plain : séparées par des virgules)","text"],["model_every_minutes","Consultation de l'IA toutes les (minutes)","number"],["horizon_bars","Durée maximale d'une position simulée (bougies)","number"],["stop_atr_multiple","Stop simulé (multiple de la volatilité ATR)","number"],["reward_multiple","Objectif simulé (multiple du risque)","number"],["skill_pack_size","Compétences données à chaque analyste","number"],["execution_arms","Méthodes dont les avis deviennent des ordres démo (séparées par des virgules ; ex. skills:director, forced:director, det:graph)","text"],["opposite_signal_policy","Signal contraire pendant qu'une position est ouverte : ignore, close_if_profit (fermer si en gain) ou close (fermer)","text"]]){
       const current=Array.isArray(cfg[field])?cfg[field].join(", "):cfg[field];const [box,input]=formLabel(label,type,current);if(type==="number")input.step="any";fields[field]=input;append(group,box);
     }
-    // basket mode: several identical positions opened together and closed together at a money target
-    const bk=cfg.basket||{};const basketBox=node("div","symbol-checks basket-box");
-    append(basketBox,node("div","label","Mode panier (positions groupées, fermées ensemble à un gain cible)"),
-      node("small","","Un panier ouvre plusieurs positions identiques en même temps, chacune avec son stop et son objectif comme d'habitude, et les ferme toutes quand leur total atteint le gain cible. Le risque total du panier est celui d'une position (partagé entre elles). Un seul panier à la fois par instrument. Compte démo uniquement."));
-    const basketPick=node("div","pick");const basketOn=new Set(bk.symbols||[]);
-    const basketChecks=known.map(name=>{const l=node("label","check");const c=node("input");c.type="checkbox";c.checked=basketOn.has(name);c.dataset.symbol=name;append(l,c,node("span","",name));append(basketPick,l);return c;});
-    const [simLabel,simBox]=checkLabel("Panier simulé : comparer, sans aucun ordre, le panier à la position seule (page Agents IA)",bk.simulate!==false);
-    const [realLabel,realBox]=checkLabel("Panier RÉEL sur le compte démo : remplace l'ordre simple sur les instruments cochés ci-dessus",!!bk.enabled);
-    const basketFlags=node("div","pick");append(basketFlags,simLabel,realLabel);
-    const [posLabel,posInput]=formLabel("Nombre de positions par panier (2 à 50)","number",bk.positions??20);
-    const [tgtLabel,tgtInput]=formLabel("Gain cible du panier en dollars","number",bk.target_usd??50);tgtInput.step="any";
-    const basketNums=node("div","form-group");append(basketNums,posLabel,tgtLabel);
-    // the basket's OWN risk settings, apart from the general ones (empty = follow the general setting)
-    const pctNow=v=>v==null?"":Number((v*100).toFixed(4));
-    const [bRiskLabel,bRisk]=formLabel("Risque total du panier (% du capital)","number",pctNow(bk.risk_per_trade));
-    const [bCapLabel,bCap]=formLabel("Plafond de risque ouvert pendant un panier (%)","number",pctNow(bk.max_open_risk));
-    const [bLotLabel,bLot]=formLabel("Lot de CHAQUE position du panier (vide = calculé d'après le risque)","number",bk.fixed_lot==null?"":bk.fixed_lot);
-    const [bSpreadLabel,bSpread]=formLabel("Écart d'achat-vente maximal du panier (vide = réglage général)","number",bk.max_spread==null?"":bk.max_spread);
-    [bRisk,bCap,bLot,bSpread].forEach(i=>{i.step="any";i.placeholder="comme le général";});
-    const basketRisk=node("div","form-group");append(basketRisk,bRiskLabel,bCapLabel,bLotLabel,bSpreadLabel);
-    append(basketBox,node("div","label","Instruments du panier"),basketPick,basketFlags,basketNums,
-      node("div","label","Risque du panier (réglage à part, vide = comme le réglage général de risque)"),basketRisk);
-    append(group,basketBox);
     // the grid: its own settings, apart from every other method
+    const pctNow=v=>v==null?"":Number((v*100).toFixed(4));
     const gd=cfg.grid||{};const gridBox=node("div","symbol-checks basket-box");
     append(gridBox,node("div","label","Grille (or) : cycles de positions enchaînés, fermés ensemble"),
       node("small","","Le directeur choisit le sens. Une première position est ouverte, puis une de plus chaque fois que le prix s'éloigne d'un pas (jusqu'au nombre choisi). Quand toutes sont ouvertes et que le total est en gain, tout est fermé et un nouveau cycle repart aussitôt, dans la fenêtre horaire (heure de Paris). Chaque position est protégée chez le courtier par un stop d'urgence commun, resserré à chaque ajout. Réglages à part de toutes les autres méthodes. Quand la grille réelle travaille un instrument, l'ordre simple n'y part plus. Compte démo uniquement."));
@@ -705,18 +703,28 @@ function settingsPage() {
     const gridFields={};const gridForm=node("div","form-group");
     gridDefs.forEach(([key,label,kind])=>{const current=kind==="pct"?pctNow(gd[key]):(Array.isArray(gd[key])?gd[key].join(", "):gd[key]);
       const [box,input]=formLabel(label,kind==="text"?"text":"number",current==null?"":current);if(kind!=="text")input.step="any";gridFields[key]={input,kind};append(gridForm,box);});
-    append(gridBox,node("div","label","Instruments de la grille"),gridPick,gridFlags,gridForm);append(group,gridBox);
-    // risk or lot per instrument, for the single order and for the basket (empty = the general / basket setting)
+    append(gridBox,node("div","label","Instruments de la grille"),gridPick,gridFlags,gridForm);
+    // the grid's own lot, step and window for one instrument (empty = the general grid setting above)
+    append(gridBox,node("div","label","Réglages de la grille propres à un instrument"),
+      node("small","","Pour tester la grille sur un autre instrument que l'or, coche-le ci-dessus puis règle ici son lot (la table de lots du plan est pensée pour l'or) et, pour un indice synthétique qui ne ferme jamais, une fenêtre de 00:00 à 23:59 avec 7 jours sur 7. Une case vide veut dire : comme le réglage général de la grille."));
+    const gsGrid=node("div","inst-grid");["Instrument","Lot fixe","Pas (× ATR)","Positions","Début","Fin","Fermeture forcée","7 jours sur 7"].forEach(h=>append(gsGrid,node("div","inst-head",h)));
+    const gsRows=known.map(name=>{const s=(gd.per_symbol||{})[name]||{};
+      const cell=(v,type)=>{const i=node("input");i.type=type||"number";if(type!=="text")i.step="any";i.placeholder="—";i.value=v==null?"":v;return i;};
+      const all=node("input");all.type="checkbox";all.checked=!!s.all_days;
+      const r={name,lot:cell(s.fixed_lot),step:cell(s.step_atr),positions:cell(s.positions),start:cell(s.window_start,"text"),end:cell(s.window_end,"text"),hard:cell(s.hard_close,"text"),all};
+      append(gsGrid,node("div","inst-name",name),r.lot,r.step,r.positions,r.start,r.end,r.hard,all);return r;});
+    const gsScroll=node("div","inst-scroll");append(gsScroll,gsGrid);append(gridBox,gsScroll);append(group,gridBox);
+    // risk or lot per instrument for the single order (empty = the general setting)
     const instBox=node("div","symbol-checks basket-box");
     append(instBox,node("div","label","Risque ou lot par instrument"),
-      node("small","","Pour chaque instrument, tu peux choisir un risque (en % du capital) ou un lot, pour l'ordre simple et pour le panier. Une case vide veut dire : comme le réglage général (ordre simple) ou comme le réglage du panier ci-dessus. Un lot fixe l'emporte sur le risque. Pour le panier, le risque est le total du panier et le lot est celui de chaque position."));
+      node("small","","Pour chaque instrument, tu peux choisir un risque (en % du capital) ou un lot pour l'ordre simple. Une case vide veut dire : comme le réglage général. Un lot fixe l'emporte sur le risque. La grille a ses propres lots (bloc Grille)."));
     const instGrid=node("div","inst-grid");
-    ["Instrument","Ordre simple · risque %","Ordre simple · lot","Panier · positions","Panier · cible $","Panier · risque total %","Panier · lot par position"].forEach(h=>append(instGrid,node("div","inst-head",h)));
+    ["Instrument","Ordre simple · risque %","Ordre simple · lot"].forEach(h=>append(instGrid,node("div","inst-head",h)));
     const instRows=known.map(name=>{
-      const s=(cfg.instrument_risk||{})[name]||{};const p=((cfg.basket||{}).per_symbol||{})[name]||{};
+      const s=(cfg.instrument_risk||{})[name]||{};
       const cell=(v,percent)=>{const i=node("input");i.type="number";i.step="any";i.placeholder="—";i.value=v==null?"":(percent?pctNow(v):v);return i;};
-      const r={name,sRisk:cell(s.risk_per_trade,true),sLot:cell(s.fixed_lot),bPos:cell(p.positions),bTarget:cell(p.target_usd),bRisk:cell(p.risk_per_trade,true),bLot:cell(p.fixed_lot)};
-      append(instGrid,node("div","inst-name",name),r.sRisk,r.sLot,r.bPos,r.bTarget,r.bRisk,r.bLot);return r;});
+      const r={name,sRisk:cell(s.risk_per_trade,true),sLot:cell(s.fixed_lot)};
+      append(instGrid,node("div","inst-name",name),r.sRisk,r.sLot);return r;});
     const instScroll=node("div","inst-scroll");append(instScroll,instGrid);append(instBox,instScroll);append(group,instBox);
     const pct=i=>i.value.trim()===""?null:Number(i.value)/100;const plain=i=>i.value.trim()===""?null:Number(i.value);
     const ex=cfg.exit_study||{};const exitBox=node("div","symbol-checks basket-box");
@@ -730,7 +738,7 @@ function settingsPage() {
     // management of the REAL orders: break-even and trailing stop (only ever tightens the stop; off by default)
     const em=cfg.exit_management||{};const manageBox=node("div","symbol-checks basket-box");
     append(manageBox,node("div","label","Gestion de la sortie des ordres réels (stop suiveur)"),
-      node("small","","Quand une position gagne le seuil choisi, son stop est resserré chez le courtier : au prix d'entrée (point d'entrée), puis suivant le meilleur gain à distance fixe (stop suiveur). Le stop ne peut que se rapprocher, jamais s'éloigner, et l'objectif ne bouge pas. Les distances sont en R : 1 R = la distance du stop de départ. Les mêmes règles sont suivies en simulation sur les mêmes entrées (page Agents IA) pour les comparer au stop fixe. Les paniers ne sont pas concernés."));
+      node("small","","Quand une position gagne le seuil choisi, son stop est resserré chez le courtier : au prix d'entrée (point d'entrée), puis suivant le meilleur gain à distance fixe (stop suiveur). Le stop ne peut que se rapprocher, jamais s'éloigner, et l'objectif ne bouge pas. Les distances sont en R : 1 R = la distance du stop de départ. Les mêmes règles sont suivies en simulation sur les mêmes entrées (page Agents IA) pour les comparer au stop fixe. Les positions de la grille ne sont pas concernées."));
     const [mOnLabel,mOn]=checkLabel("Gérer la sortie des ordres réels",!!em.enabled);const mOnWrap=node("div","pick");append(mOnWrap,mOnLabel);
     const [mBeLabel,mBe]=formLabel("Stop au prix d'entrée à partir d'un gain de (R, vide = jamais)","number",em.breakeven_at_r==null?"":em.breakeven_at_r);
     const [mStartLabel,mStart]=formLabel("Le stop suiveur démarre à un gain de (R, vide = pas de stop suiveur)","number",em.trail_start_r==null?"":em.trail_start_r);
@@ -751,10 +759,13 @@ function settingsPage() {
       const patch={symbols:fields.symbols.value.split(",").map(s=>s.trim()).filter(Boolean),timeframe:fields.timeframe.value.trim(),execution_arms:fields.execution_arms.value.split(",").map(s=>s.trim()).filter(Boolean),opposite_signal_policy:fields.opposite_signal_policy.value.trim()};
       for(const f of ["model_every_minutes","horizon_bars","stop_atr_multiple","reward_multiple","skill_pack_size"])patch[f]=Number(fields[f].value);
       if(!patch.symbols.length){pilotNote.textContent="Coche au moins un instrument à analyser.";return;}
-      patch.basket={symbols:basketChecks.filter(c=>c.checked).map(c=>c.dataset.symbol),positions:Number(posInput.value),target_usd:Number(tgtInput.value),simulate:simBox.checked,enabled:realBox.checked,
-        risk_per_trade:pct(bRisk),max_open_risk:pct(bCap),fixed_lot:plain(bLot),max_spread:plain(bSpread),per_symbol:{}};
       patch.model_variants=fields.model_variants.value.split(",").map(s=>s.trim()).filter(Boolean);
       patch.grid={enabled:gReal.checked,simulate:gSim.checked,symbols:gridChecks.filter(c=>c.checked).map(c=>c.dataset.symbol)};
+      patch.grid.per_symbol={};
+      gsRows.forEach(r=>{const own={};const num=i=>i.value.trim()===""?null:Number(i.value);
+        if(num(r.lot)!==null)own.fixed_lot=num(r.lot);if(num(r.step)!==null)own.step_atr=num(r.step);if(num(r.positions)!==null)own.positions=num(r.positions);
+        if(r.start.value.trim())own.window_start=r.start.value.trim();if(r.end.value.trim())own.window_end=r.end.value.trim();if(r.hard.value.trim())own.hard_close=r.hard.value.trim();
+        if(r.all.checked)own.all_days=true;if(Object.keys(own).length)patch.grid.per_symbol[r.name]=own;});
       const nullable=["min_gain_pct","min_gain_usd","day_target_pct","day_target_usd","fixed_lot"];
       for(const [key,f] of Object.entries(gridFields)){const raw=f.input.value.trim();
         if(f.kind==="text")patch.grid[key]=key==="sim_steps"?raw.split(",").map(s=>s.trim()).filter(Boolean).map(Number):raw;
@@ -778,14 +789,7 @@ function settingsPage() {
       instRows.forEach(r=>{
         const single={};if(pct(r.sRisk)!==null)single.risk_per_trade=pct(r.sRisk);if(plain(r.sLot)!==null)single.fixed_lot=plain(r.sLot);
         if(Object.keys(single).length)patch.instrument_risk[r.name]=single;
-        const own={};if(plain(r.bPos)!==null)own.positions=plain(r.bPos);if(plain(r.bTarget)!==null)own.target_usd=plain(r.bTarget);
-        if(pct(r.bRisk)!==null)own.risk_per_trade=pct(r.bRisk);if(plain(r.bLot)!==null)own.fixed_lot=plain(r.bLot);
-        if(Object.keys(own).length)patch.basket.per_symbol[r.name]=own;
       });
-      if(patch.basket.enabled&&!bk.enabled){
-        if(!patch.basket.symbols.length){pilotNote.textContent="Coche au moins un instrument pour le panier réel.";return;}
-        if(typeof confirm==="function"&&!confirm(`Activer le panier RÉEL (compte démo) ? Chaque décision d'achat ou de vente sur ${patch.basket.symbols.join(", ")} ouvrira ${patch.basket.positions} positions, fermées ensemble à +${patch.basket.target_usd} $. Les ordres automatiques doivent aussi être activés.`))return;
-      }
       try{await get("/autopilot/config",{method:"PATCH",headers:{"X-Operator-Key":agentKey.value||keyInput.value,"X-Operator-Name":"preview-local","Content-Type":"application/json"},body:JSON.stringify(patch)});pilotNote.textContent="Réglages enregistrés. Ils sont pris en compte au prochain cycle d'analyse.";}catch(error){pilotNote.textContent=friendly(error);}
     });
     append(pilotForm,group,save,pilotNote);
@@ -827,6 +831,8 @@ document.getElementById("pilot-confirm").addEventListener("click",async()=>{
   try{
     const phraseValue=document.getElementById("pilot-phrase").value,headers={"X-Operator-Key":pilotKey.value,"X-Operator-Name":"preview-local","Content-Type":"application/json"};
     if(pilotTarget==="close_all"){await get("/autopilot/close-all",{method:"POST",headers,body:JSON.stringify({confirm:phraseValue})});pilotKey.value="";pilotMessage.textContent="";pilotDialog.close();render(active);return;}
+    if(pilotTarget.startsWith("grid_")){const result=await get("/autopilot/grid",{method:"POST",headers,body:JSON.stringify({action:{grid_start:"start",grid_stop:"stop",grid_stop_close:"stop_close"}[pilotTarget],confirm:pilotTarget==="grid_start"?phraseValue:undefined})});
+      pilotKey.value="";pilotMessage.textContent="";pilotDialog.close();updateModeBadge(result.status);render(active);return;}
     const result=await get("/autopilot/mode",{method:"POST",headers,body:JSON.stringify({mode:pilotTarget,confirm:pilotTarget==="demo_auto"?phraseValue:undefined})});
     pilotKey.value="";pilotMessage.textContent="";pilotDialog.close();updateModeBadge(result.status);render(active);
   }catch(error){pilotMessage.textContent=`Erreur : ${friendly(error)}`;}
