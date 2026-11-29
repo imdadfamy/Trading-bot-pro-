@@ -17,6 +17,7 @@ DEFAULT_GRID = {
     "single_orders": "keep",     # what the single orders do on an instrument while the real grid works it: "keep" (both) or "pause"
     "symbols": ["XAUUSD"],
     "positions": 5,
+    "open_mode": "all",          # "all": the N positions open together at the start of a cycle; "progressive": one more each time the price moves a step
     "step_atr": 1.5,             # step between two entries = step_atr x ATR(14), fixed when the cycle starts
     "close_min_positions": 5,    # the cycle closes at gain only once this many positions are open (1 = as soon as it is in gain)
     "min_gain_pct": 0.001, "min_gain_usd": None,   # minimum total gain to close a cycle (the larger of the two when both are set)
@@ -72,6 +73,8 @@ def grid_error(item) -> str | None:
     for key in ("enabled", "simulate", "sim_coin"):
         if key in item and not isinstance(item[key], bool):
             return f"grid.{key} must be true or false"
+    if item.get("open_mode", "all") not in ("all", "progressive"):
+        return "grid.open_mode must be all or progressive"
     if item.get("single_orders", "keep") not in ("keep", "pause"):
         return "grid.single_orders must be keep or pause"
     symbols = item.get("symbols", [])

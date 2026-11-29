@@ -242,6 +242,8 @@ class GridEngine:
                     price = bar.ask if side == "BUY" else bar.bid
                     state["cycle"] = G.new_cycle(side, step_atr * value, G.lot_for(state["day"]["equity0"], grid),
                                                  state["day"]["equity0"], price, bar.closed_at, id=str(uuid.uuid4()), variant=name)
+                    if grid["open_mode"] == "all":  # the N positions open together, at the same price
+                        state["cycle"]["entries"] = [[price, state["cycle"]["lot"]] for _ in range(grid["positions"])]
             state["last_bar"] = bar.closed_at.isoformat()
         self._put(key, state)
 
@@ -371,8 +373,18 @@ class GridEngine:
                 self._put(f"grid:real:{symbol}", None)  # nothing opened: the cycle never existed
                 self._put(f"grid:backoff:{symbol}", (now + timedelta(seconds=60)).isoformat())
             return
+        if grid["open_mode"] == "all":  # the other positions of the cycle, one after the other, right away
+            for _ in range(grid["positions"] - 1):
+                try:
+                    with pilot._lock:
+                        view = pilot.executor.grid_view(symbol, pilot.offset_hours)
+                except Exception:  # noqa: BLE001
+                    break
+                live, _ = self._members(state, view)
+                if not self._send_member(symbol, config, grid, now, state, view, live, None):
+                    break  # a refusal leaves a smaller cycle, which then works like a progressive one
         self._log("autopilot.grid_started", cycle_id, {"symbol": symbol, "side": state["side"], "step": state["step"], "lot": lot,
-                                                       "votes": entry["votes"]})
+                                                       "positions": state["sent"], "votes": entry["votes"]})
 
     def _add_real(self, symbol, config, grid, now, state, view, live, halt) -> None:
         if self._send_member(symbol, config, grid, now, state, view, live, halt):
@@ -467,6 +479,12 @@ def grid_status(store, config: dict) -> dict:
         if raw:
             state = json.loads(raw)
             out["real"][symbol] = {k: state.get(k) for k in ("id", "side", "step", "lot", "started_at", "sent", "closing", "direction")}
+            own = G.for_symbol(grid, symbol)
+            entries = [o["entry"] for o in sorted(store.open_orders(), key=lambda o: o["opened_at"])
+                       if o.get("basket_id") == state.get("id") and o.get("entry")]
+            out["real"][symbol]["max_positions"] = own["positions"]
+            if entries and state.get("sent", 0) < own["positions"]:  # where the next position of a progressive cycle opens
+                out["real"][symbol]["next_level"] = round(entries[-1] - state["step"] if state["side"] == "BUY" else entries[-1] + state["step"], 5)
         day = store.state_get(f"grid:day:real:{symbol}")
         if day:
             out["day"][symbol] = json.loads(day)

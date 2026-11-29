@@ -90,6 +90,11 @@ class PureTests(unittest.TestCase):
         self.assertIsNotNone(G.grid_error({"max_open_risk_pct": 0}))
         self.assertIsNotNone(G.grid_error({"max_open_risk_pct": 11}))
 
+    def test_the_opening_mode_defaults_to_all_together_and_is_validated(self):
+        self.assertEqual(G.DEFAULT_GRID["open_mode"], "all")
+        self.assertIsNone(G.grid_error({"open_mode": "progressive"}))
+        self.assertIsNotNone(G.grid_error({"open_mode": "slow"}))
+
     def cycle(self, side="BUY", entries=None, **kw):
         c = G.new_cycle(side, 6.0, 0.2, 10000.0, 4000.0, at(2, 3))
         if entries:
@@ -207,7 +212,7 @@ class SimulationTests(unittest.TestCase):
         self.m1 = []
         self.pilot.fetch = lambda symbol, timeframe, count: ((self.m1 if timeframe == "M1" else self.slow)[-count:], {})
         autopilot.set_config(self.store, {"grid": {"positions": 2, "close_min_positions": 2, "fixed_lot": 0.1, "step_atr": 2.0,
-                                                    "sim_steps": [], "sim_coin": False, "day_target_pct": None}, "model_variants": ["forced"]}, author="t")
+                                                    "sim_steps": [], "sim_coin": False, "day_target_pct": None, "open_mode": "progressive"}, "model_variants": ["forced"]}, author="t")
 
     def run_path(self, closes, start=at(2, 3, 0)):
         """Feed the simulation one minute at a time, like the live loop would see it."""
@@ -235,6 +240,15 @@ class SimulationTests(unittest.TestCase):
         # a second cycle began right after the first closed (a direction newer than the first one's was asked for)
         self.assertGreaterEqual(len(self.store.grid_cycles(kind="sim")) + (1 if grid_status(self.store, autopilot.get_config(self.store))
                                                                          ["sim"]["XAUUSD"]["x2"]["open"] else 0), 2)
+
+    def test_in_the_all_together_mode_every_position_of_the_cycle_starts_at_once_and_closes_as_a_whole(self):
+        autopilot.set_config(self.store, {"grid": {"open_mode": "all"}}, author="t")
+        self.run_path([4000.0] * 3 + [4003.0] * 2)
+        rows = self.cycles()
+        self.assertEqual((rows[0]["positions"], rows[0]["reason"], rows[0]["side"]), (2, "objectif du cycle", "BUY"))   # both were there from the start
+        self.assertGreater(rows[0]["pnl"], 10.0)
+        started = [json.loads(self.store.state_get(f"grid:sim:XAUUSD:x2"))]
+        self.assertTrue(all(len(c["cycle"]["entries"]) == 2 for c in started if c["cycle"]))
 
     def test_a_crash_ends_the_cycle_on_the_global_stop(self):
         self.run_path([4000.0] * 3 + [3700.0] * 3)
@@ -287,6 +301,7 @@ class FakeBroker:
         self.store, self.bid, self.ask, self.positions, self.next = store, 4000.0, 4000.3, [], 100
         self.vpu = 100.0
         self.sent, self.moves, self.closed, self.refuse = [], [], [], False
+        self.refuse_after = None
 
     def grid_view(self, symbol, offset_hours=0.0):
         rows = []
@@ -298,7 +313,7 @@ class FakeBroker:
 
     def send(self, store, **kw):
         self.sent.append(kw)
-        if self.refuse:
+        if self.refuse or (self.refuse_after is not None and len(self.positions) >= self.refuse_after):
             return {"state": "refused", "code": "risk", "message": "x"}
         buy = kw["side"] == "BUY"
         price, ticket = (self.ask if buy else self.bid), self.next
@@ -347,7 +362,7 @@ class RealGridTests(unittest.TestCase):
         self.step = 2.0 * autopilot.atr(self.slow)
         autopilot.set_config(self.store, {"model_variants": ["forced"], "grid": {
             "enabled": True, "simulate": False, "positions": 2, "close_min_positions": 2, "fixed_lot": 0.1, "step_atr": 2.0,
-            "min_gain_pct": None, "min_gain_usd": 10, "day_target_pct": None, "day_target_usd": None}}, author="t")
+            "min_gain_pct": None, "min_gain_usd": 10, "day_target_pct": None, "day_target_usd": None, "open_mode": "progressive"}}, author="t")
         self.store.release_killed(author="t", reason="test")
         autopilot.set_mode(self.store, "demo_auto", author="t", execution_available=True)
         self.engine = self.pilot.grid_engine()
@@ -498,6 +513,38 @@ class RealGridTests(unittest.TestCase):
         self.assertGreater(price - plan["reward_multiple"] * plan["stop_distance"], 0)   # and a target a SELL could also have
         moves = self.broker.moves[-1]
         self.assertGreaterEqual(moves[0]["new_sl"], 0.5 * price - 1)            # the common emergency stop is clamped the same way
+
+    def test_in_the_all_together_mode_the_cycle_opens_every_position_in_one_pass(self):
+        autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")
+        self.tick()
+        self.assertEqual(self.state()["sent"], 3)                                 # three positions, no waiting for the price
+        self.assertEqual(len(self.broker.sent), 3)
+        self.assertEqual(len(self.broker.moves[-1]), 3)                           # all three share the tighter emergency stop
+        started = [e for e in self.store.journal.events(30) if e["kind"] == "autopilot.grid_started"]
+        self.assertEqual(json.loads(started[0]["payload"])["positions"], 3)
+        self.broker.reprice(4000.0 + 2.0)                                         # the total of the three is in gain: one closing, as a whole
+        self.tick()
+        self.assertEqual(len(self.broker.closed[-1][0]), 3)
+        self.assertEqual(self.broker.closed[-1][1], "grid objectif du cycle")
+        self.assertIsNone(self.state())
+        self.assertEqual(self.store.grid_cycles(kind="real")[0]["positions"], 3)
+
+    def test_in_the_all_together_mode_a_refusal_leaves_a_smaller_cycle_that_goes_on(self):
+        autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")
+        self.broker.refuse_after = 1                                              # the broker accepts the first position only
+        self.tick()
+        self.assertEqual(self.state()["sent"], 1)
+        self.assertIsNotNone(self.state()["retry_at"])
+        self.assertIn("autopilot.grid_refused", [e["kind"] for e in self.store.journal.events(30)])
+
+    def test_the_interface_says_where_the_next_position_of_a_progressive_cycle_opens(self):
+        self.tick()
+        real = grid_status(self.store, autopilot.get_config(self.store))["real"]["XAUUSD"]
+        self.assertEqual((real["sent"], real["max_positions"]), (1, 2))
+        self.assertAlmostEqual(real["next_level"], self.broker.ask - self.step, places=3)    # the last entry minus one step
+        self.broker.reprice(4000.0 - self.step * 1.1)
+        self.tick()
+        self.assertNotIn("next_level", grid_status(self.store, autopilot.get_config(self.store))["real"]["XAUUSD"])   # the cycle is complete
 
     def test_a_refused_first_position_leaves_no_cycle_and_a_refused_addition_is_retried(self):
         self.broker.refuse = True
@@ -765,6 +812,7 @@ class DefaultsAndKeepAwakeTests(unittest.TestCase):
         store, pilot, _ = base.build(folder.name, {symbol: slow}, base.FakeProvider(), calendar=lambda: Calm(), clock=lambda: clock["now"])
         autopilot.set_config(store, {"model_variants": ["forced"], "grid": {"symbols": [symbol], "sim_steps": [], "sim_coin": False}}, author="t")
         pilot.executor = FakeBroker(store)                                            # the broker tells the value of a point
+        pilot.executor.vpu = 1.0                                                      # about one dollar per point and lot on a synthetic index
         engine = pilot.grid_engine()
         m1 = []
         pilot.fetch = lambda s, timeframe, count: ((m1 if timeframe == "M1" else slow)[-count:], {})
