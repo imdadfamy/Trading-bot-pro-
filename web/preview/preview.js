@@ -359,6 +359,29 @@ function gridCard(pilot) {
   append(panel, actions);
   return panel;
 }
+function rangeCard(pilot) {
+  const r = pilot.range || {};
+  const panel = card("Range de la session asiatique (or et US30) : simulation seule");
+  const strip = node("div", "pilot-strip");
+  const pass = r.last_pass;
+  append(strip, node("span", `chip ${r.simulate ? "buy" : ""}`, r.simulate ? "SIMULATION ACTIVE" : "SIMULATION ARRÊTÉE"),
+    node("span", "sub", `· aucun ordre réel (jamais) · dernier passage : ${pass ? when(pass.at) : "aucun"}${pass ? ` · ${Object.entries(pass.symbols || {}).map(([s, v]) => `${s} : ${v}`).join(" ; ")}` : ""}`));
+  append(panel, strip);
+  const names = { return: "retour dans le range", continuation: "continuation" };
+  const money = v => v === null || v === undefined ? "—" : `${signed(v)} $`;
+  (r.symbols || []).forEach(sym => {
+    append(panel, node("h3", "", sym.label || sym.symbol));
+    (sym.versions || []).forEach(v => {
+      const head = `${names[v.scenario] || v.scenario}, filtre d'accélération ${v.variant === "on" ? "actif" : "désactivé (jumeau)"}`;
+      const body = v.trades ? `${v.trades} trades · net ${money(v.net)} · moyen ${money(v.mean)} · gagnants ${Math.round((v.win_rate || 0) * 100)} % (gain moyen ${money(v.mean_win)}, perte moyenne ${money(v.mean_loss)}) · recul maximal ${num(v.max_drawdown)} $ · premier trade seul : ${v.first_trade_only.trades} trades, ${money(v.first_trade_only.net)} · réentrées : ${v.reentries.trades} trades, ${money(v.reentries.net)}${(v.slots || []).map(s => ` · ${s.name} : ${s.trades} trades, ${money(s.net)}`).join("")}` : "aucun trade clos pour le moment";
+      const live = v.open ? ` · EN COURS : ${v.open.side === "BUY" ? "achat" : "vente"} à ${num(v.open.entry)}, objectif ${num(v.open.target)}, stop ${num(v.open.stop)}` : v.pending ? ` · en attente de confirmation (${v.pending.side === "BUY" ? "achat" : "vente"})` : "";
+      append(panel, info(`${head} : ${body}${live}`));
+    });
+  });
+  if ((r.refusals || []).length) append(panel, info(`Signaux écartés, annulés ou refusés (motifs les plus fréquents) : ${r.refusals.map(([why, n]) => `${why} × ${n}`).join(" · ")}`));
+  append(panel, info("Chaque signal, accepté ou refusé, est journalisé avec son motif. Les résultats sont nets du spread (achat à l'ask, vente au bid) ; un trade dont les bougies manquent est clos et marqué « données manquantes »."));
+  return panel;
+}
 function perfBadge(item) {
   if (item.significantly_positive) return "RÉSULTAT SIGNIFICATIF";
   return item.small_sample ? "ÉCHANTILLON INSUFFISANT" : "NON SIGNIFICATIF";
@@ -524,6 +547,7 @@ async function dashboard(sequence) {
   append(content, tiles);
   if (pilot) append(content, pilotCard(pilot));
   if (pilot && pilot.grid) append(content, gridCard(pilot));
+  if (pilot && pilot.range) append(content, rangeCard(pilot));
   append(content, positionsCard(positions));
   const instruments = overview.instruments || [];
   const pick = symbol => { chartSymbol = symbol; render("Command Center"); };

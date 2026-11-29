@@ -21,6 +21,7 @@ from uuid import uuid4
 from .autopilot_features import atr, features, has_family_word, is_synthetic, planned_trade, skill_pack, spike_stats
 from .exit_rules import clean_rules, gain_r, rules_for, rules_ok, tightened_stop
 from .grid import DEFAULT_GRID, grid_error, merged_per_symbol
+from .range_scalp import DEFAULT_RANGE, range_config, range_error
 from .agents import graph_agent
 from .backtest import BacktestConfig, sma_signal
 from .core import Action, Limits, Report, Snapshot, utcnow
@@ -82,6 +83,9 @@ DEFAULT_CONFIG = {
     # each time the price moves one step against the last entry, all closed together at a gain, a new cycle at once, inside a time
     # window. On the instruments listed here (and only when "enabled"), it replaces the single order. See grid.py.
     "grid": DEFAULT_GRID,
+    # The range module (gold and Wall Street 30 in the Asian session): range re-entry and continuation scalping, SIMULATED only (it never
+    # sends an order), apart from every other method. See range_scalp.py.
+    "range": DEFAULT_RANGE,
 }
 EXIT_PREFIX = "exit:"
 INSTRUMENT_LIMITS = {"risk_per_trade": (0.0005, 0.05), "fixed_lot": (0.0001, 100000)}
@@ -132,6 +136,7 @@ def get_config(store: ResearchStore) -> dict:
     saved_grid = config.get("grid") or {}
     config["grid"] = {**DEFAULT_GRID, **saved_grid,  # the pre-filled instruments stay unless a saved row replaces them
                       "per_symbol": merged_per_symbol(saved_grid.get("per_symbol"))}
+    config["range"] = range_config(config.get("range"))
     return config
 
 
@@ -218,6 +223,13 @@ def set_config(store: ResearchStore, patch: dict, *, author: str) -> dict:
             item = {**config.get("grid", DEFAULT_GRID), **item}
             if item["close_min_positions"] > item["positions"]:
                 raise ValueError("grid.close_min_positions cannot exceed grid.positions")
+        elif key == "range":
+            problem = range_error(item)
+            if problem:
+                raise ValueError(problem)
+            saved = config.get("range") or {}
+            item = {**saved, **item, "per_symbol": {**(saved.get("per_symbol") or {}), **(item.get("per_symbol") or {})},
+                    "slippage": {**(saved.get("slippage") or {}), **(item.get("slippage") or {})}}
         elif key == "instrument_exit":
             if (not isinstance(item, dict) or len(item) > 24
                     or any(not isinstance(s, str) or not 1 <= len(s) <= 60 or not isinstance(v, dict) or set(v) - {"reward_multiple", "horizon_bars"}
@@ -728,6 +740,13 @@ class Autopilot:
             self._grid = GridEngine(self)
         return self._grid
 
+    def range_engine(self):
+        """The range module's engine (simulation only), created on first use."""
+        if getattr(self, "_range", None) is None:
+            from .autopilot_range import RangeEngine
+            self._range = RangeEngine(self)
+        return self._range
+
     def manage_exits(self, positions) -> list[dict]:
         """Apply the management rules to the open REAL positions (break-even and trailing stop). Only ever tightens a stop.
 
@@ -1023,8 +1042,10 @@ def status(store: ResearchStore, now: datetime | None = None) -> dict:
     # every instrument the pilot knows, analysed or not, so a ticked-off one can still be ticked back on
     known = list(dict.fromkeys([*DEFAULT_CONFIG["symbols"], *config["symbols"]]))
     from .autopilot_grid import grid_status
+    from .autopilot_range import range_status
     return {"mode": mode, "active": mode != "off", "config": config, "known_symbols": known, "baskets": baskets,
             "grid": grid_status(store, config),
+            "range": range_status(store, config),
             "alive": age is not None and age < 120, "heartbeat_age_seconds": age,
             "cycles": beat.get("cycles", 0), "errors": beat.get("errors", 0), "last_error": beat.get("last_error"),
             "last_cycle": beat.get("last_cycle", {}), "symbol_status": beat.get("symbol_status", {}),
@@ -1089,7 +1110,7 @@ class AutopilotRunner:
         store = self.autopilot.store
         now = self.autopilot.clock()
         # Windows must not fall asleep while the agents work or a position still needs following
-        needed = get_mode(store) != "off" or bool(store.open_orders()) or bool(get_config(store)["grid"]["enabled"])
+        needed = get_mode(store) != "off" or bool(store.open_orders()) or bool(get_config(store)["grid"]["enabled"]) or self.autopilot.range_engine().needs_awake(now)
         holding = self.keep_awake.set(needed)
         if (store.state_get("autopilot_keep_awake") == "true") != holding:
             store.state_set("autopilot_keep_awake", "true" if holding else "false")
@@ -1104,6 +1125,10 @@ class AutopilotRunner:
             self.autopilot.grid_engine().tick()  # simulated grids and, when switched on, the real demo grid
         except Exception as exc:  # noqa: BLE001
             store.journal.log("autopilot.error", "grid", {"error": type(exc).__name__, "message": str(exc)[:200]})
+        try:
+            self.autopilot.range_engine().tick()  # the range module: simulation only, no order
+        except Exception as exc:  # noqa: BLE001
+            store.journal.log("autopilot.error", "range", {"error": type(exc).__name__, "message": str(exc)[:200]})
         if self.autopilot.executor is not None and (self._last_reconcile is None
                                                     or (now - self._last_reconcile).total_seconds() >= 60):
             self._last_reconcile = now

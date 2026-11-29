@@ -93,6 +93,15 @@ class ResearchStore:
               cycle_id TEXT PRIMARY KEY, kind TEXT NOT NULL, variant TEXT NOT NULL, symbol TEXT NOT NULL,
               started_at TEXT NOT NULL, ended_at TEXT NOT NULL, side TEXT NOT NULL, positions INTEGER NOT NULL,
               step REAL, lot REAL, equity0 REAL, pnl REAL NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS range_trades (
+              trade_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, scenario TEXT NOT NULL, variant TEXT NOT NULL, session_date TEXT NOT NULL,
+              rank INTEGER NOT NULL, side TEXT NOT NULL, signal_at TEXT NOT NULL, entered_at TEXT NOT NULL, exited_at TEXT NOT NULL,
+              entry REAL NOT NULL, stop REAL NOT NULL, target REAL NOT NULL, exit_price REAL NOT NULL, lot REAL NOT NULL,
+              spread REAL, net_rr REAL, points REAL NOT NULL, money REAL NOT NULL, r REAL NOT NULL, reason TEXT NOT NULL,
+              hour INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS range_signals (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, symbol TEXT NOT NULL, scenario TEXT NOT NULL, variant TEXT NOT NULL,
+              status TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}');
             CREATE TABLE IF NOT EXISTS operational_state (
               name TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO operational_state(name,value) VALUES ('kill_switch','true');
@@ -268,6 +277,38 @@ class ResearchStore:
                 args.append(value)
         with self.journal.connect() as db:
             return [dict(r) for r in db.execute(query + " ORDER BY ended_at", args)]
+
+    def record_range_trade(self, row: dict) -> None:
+        """One finished simulated range trade (the range module never sends an order)."""
+        keys = ("trade_id", "symbol", "scenario", "variant", "session_date", "rank", "side", "signal_at", "entered_at", "exited_at",
+                "entry", "stop", "target", "exit_price", "lot", "spread", "net_rr", "points", "money", "r", "reason", "hour")
+        with self.journal.connect() as db:
+            db.execute(f"INSERT OR REPLACE INTO range_trades({','.join(keys)},detail) VALUES({','.join('?' * (len(keys) + 1))})",
+                       (*[row[k] for k in keys], json.dumps(row.get("detail") or {}, default=str)))
+
+    def range_trades(self, *, since: str | None = None, until: str | None = None, symbol: str | None = None) -> list[dict]:
+        query, args = "SELECT * FROM range_trades WHERE 1=1", []
+        for clause, value in (("exited_at>=?", since), ("exited_at<?", until), ("symbol=?", symbol)):
+            if value:
+                query += " AND " + clause
+                args.append(value)
+        with self.journal.connect() as db:
+            return [dict(r) for r in db.execute(query + " ORDER BY exited_at", args)]
+
+    def record_range_signal(self, *, at, symbol, scenario, variant, status, reason, detail=None) -> None:
+        with self.journal.connect() as db:
+            db.execute("INSERT INTO range_signals(at,symbol,scenario,variant,status,reason,detail) VALUES(?,?,?,?,?,?,?)",
+                       (at, symbol, scenario, variant, status, reason, json.dumps(detail or {}, default=str)))
+
+    def range_signals(self, *, since: str | None = None, until: str | None = None, limit: int | None = None) -> list[dict]:
+        query, args = "SELECT * FROM range_signals WHERE 1=1", []
+        for clause, value in (("at>=?", since), ("at<?", until)):
+            if value:
+                query += " AND " + clause
+                args.append(value)
+        query += " ORDER BY id DESC" + (f" LIMIT {int(limit)}" if limit else "")
+        with self.journal.connect() as db:
+            return [dict(r) for r in db.execute(query, args)]
 
     def basket_realised(self, basket_id: str) -> float:
         """Money already booked by the members of a basket that are closed (a partial basket keeps counting them)."""
