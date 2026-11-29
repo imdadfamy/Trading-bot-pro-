@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from .autopilot_features import atr, features, has_family_word, is_synthetic, planned_trade, skill_pack, spike_stats
 from .exit_rules import clean_rules, gain_r, rules_for, rules_ok, tightened_stop
-from .grid import DEFAULT_GRID, grid_error
+from .grid import DEFAULT_GRID, grid_error, merged_per_symbol
 from .agents import graph_agent
 from .backtest import BacktestConfig, sma_signal
 from .core import Action, Limits, Report, Snapshot, utcnow
@@ -131,7 +131,7 @@ def get_config(store: ResearchStore) -> dict:
     config["exit_management"] = {**DEFAULT_CONFIG["exit_management"], **(config.get("exit_management") or {})}
     saved_grid = config.get("grid") or {}
     config["grid"] = {**DEFAULT_GRID, **saved_grid,  # the pre-filled instruments stay unless a saved row replaces them
-                      "per_symbol": {**DEFAULT_GRID["per_symbol"], **(saved_grid.get("per_symbol") or {})}}
+                      "per_symbol": merged_per_symbol(saved_grid.get("per_symbol"))}
     return config
 
 

@@ -791,7 +791,7 @@ function settingsPage() {
     append(gridBox,node("div","label","Instruments de la grille"),gridPick,gridFlags,singleLabel,openLabel,gridForm);
     // the grid's own lot, step and window for one instrument (empty = the general grid setting above)
     append(gridBox,node("div","label","Réglages de la grille propres à un instrument"),
-      node("small","","Pour tester la grille sur un autre instrument que l'or, coche-le ci-dessus puis règle ici son lot (la table de lots du plan est pensée pour l'or) et, pour un indice synthétique qui ne ferme jamais, une fenêtre de 00:00 à 23:59 avec 7 jours sur 7. Une case vide veut dire : comme le réglage général de la grille."));
+      node("small","","Pour tester la grille sur un autre instrument que l'or, coche-le ci-dessus puis règle ici son lot (la table de lots du plan est pensée pour l'or) et, pour un indice synthétique qui ne ferme jamais, une fenêtre de 00:00 à 23:59 avec 7 jours sur 7. Une case vide veut dire : comme le réglage général de la grille. Lots pré-remplis d'après le rejeu hors ligne : Volatility 10 : 1, Boom 500 : 0,5, Crash 500 : 0,5 (positifs dans toutes les simulations à ces lots) ; les trois Drift Switch : 0,25, mais ils sont déconseillés (négatifs dans toutes les simulations, à tous les lots)."));
     const gsGrid=node("div","inst-grid");["Instrument","Lot fixe","Pas (× ATR)","Positions","Début","Fin","Fermeture forcée","7 jours sur 7"].forEach(h=>append(gsGrid,node("div","inst-head",h)));
     const gsRows=known.map(name=>{const s=(gd.per_symbol||{})[name]||{};
       const cell=(v,type)=>{const i=node("input");i.type=type||"number";if(type!=="text")i.step="any";i.placeholder="—";i.value=v==null?"":v;return i;};

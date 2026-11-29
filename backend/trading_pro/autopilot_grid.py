@@ -26,7 +26,7 @@ MEMBER_MAX_AGE_SECONDS = 36 * 3600
 
 def grid_config(config: dict) -> dict:
     saved = config.get("grid") or {}
-    return {**G.DEFAULT_GRID, **saved, "per_symbol": {**G.DEFAULT_GRID["per_symbol"], **(saved.get("per_symbol") or {})}}
+    return {**G.DEFAULT_GRID, **saved, "per_symbol": G.merged_per_symbol(saved.get("per_symbol"))}
 
 
 def _parse(text: str) -> datetime:

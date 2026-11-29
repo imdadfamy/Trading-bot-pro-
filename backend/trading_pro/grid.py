@@ -37,12 +37,28 @@ DEFAULT_GRID = {
     "value_per_unit": {"XAUUSD": 100.0},  # money per price unit per lot, used by the simulation (the broker's own value is used live)
     # Per instrument (anything left out follows the settings above): fixed_lot, step_atr, positions, window_start, window_end, hard_close,
     # all_days (true = every day, for a market that never closes such as the synthetic indices).
-    # Pre-filled for the synthetic indices (a lot is worth about 1 $ per price unit there, so the gold table means nothing): a lot below
-    # (global stop in $) / (20 x step) lets a cycle of five positions breathe, and these markets never close. Change them freely.
+    # Pre-filled for the synthetic indices (a lot is worth about 1 $ per price unit there, so the gold table means nothing; these markets
+    # never close). The lots come from the offline replay of six positions opened together: Volatility 10, Boom 500 and Crash 500 were
+    # positive in every draw up to 1 to 2 lots with no global stop, and the stops began at 2 to 4 lots; the three Drift Switch were negative
+    # in every draw at every lot (a drifting price runs away from the grid), so they get the smallest lot and are not recommended.
     "per_symbol": {name: {"fixed_lot": lot, "window_start": "00:00", "window_end": "23:59", "hard_close": "23:59", "all_days": True}
-                   for name, lot in (("Boom 500 Index", 12.0), ("Crash 500 Index", 25.0), ("Volatility 10 Index", 25.0),
-                                     ("Drift Switch Index 10", 40.0), ("Drift Switch Index 20", 40.0), ("Drift Switch Index 30", 20.0))},
+                   for name, lot in (("Volatility 10 Index", 1.0), ("Boom 500 Index", 0.5), ("Crash 500 Index", 0.5),
+                                     ("Drift Switch Index 10", 0.25), ("Drift Switch Index 20", 0.25), ("Drift Switch Index 30", 0.25))},
 }
+# The first pre-filled lots, replaced by the ones above: a saved row that is still exactly one of these was never edited by the operator.
+LEGACY_LOTS = {"Boom 500 Index": 12.0, "Crash 500 Index": 25.0, "Volatility 10 Index": 25.0,
+               "Drift Switch Index 10": 40.0, "Drift Switch Index 20": 40.0, "Drift Switch Index 30": 20.0}
+
+
+def merged_per_symbol(saved: dict | None) -> dict:
+    """The pre-filled rows, over which the operator's own saved rows win; an old pre-filled row that was never edited gives way to the new one."""
+    out = {name: dict(row) for name, row in DEFAULT_GRID["per_symbol"].items()}
+    for name, row in (saved or {}).items():
+        untouched = name in LEGACY_LOTS and row == {"fixed_lot": LEGACY_LOTS[name], "window_start": "00:00", "window_end": "23:59",
+                                                    "hard_close": "23:59", "all_days": True}
+        if not untouched:
+            out[name] = row
+    return out
 SYMBOL_KEYS = ("fixed_lot", "step_atr", "positions", "window_start", "window_end", "hard_close", "all_days")
 NUMBER_LIMITS = {
     "positions": (2, 10), "step_atr": (0.3, 10), "close_min_positions": (1, 10), "min_gain_pct": (0, 0.05), "min_gain_usd": (0, 100000),

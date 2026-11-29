@@ -788,8 +788,8 @@ class DefaultsAndKeepAwakeTests(unittest.TestCase):
             store, _, _ = base.build(temp, {"XAUUSD": base.rising("XAUUSD")})
             per = autopilot.get_config(store)["grid"]["per_symbol"]
             self.assertEqual(set(per), set(self.SYNTH))                              # gold keeps the capital table: no row
-            self.assertEqual({k: per[k]["fixed_lot"] for k in per}, {"Boom 500 Index": 12.0, "Crash 500 Index": 25.0,
-                             "Volatility 10 Index": 25.0, "Drift Switch Index 10": 40.0, "Drift Switch Index 20": 40.0, "Drift Switch Index 30": 20.0})
+            self.assertEqual({k: per[k]["fixed_lot"] for k in per}, {"Volatility 10 Index": 1.0, "Boom 500 Index": 0.5, "Crash 500 Index": 0.5,
+                             "Drift Switch Index 10": 0.25, "Drift Switch Index 20": 0.25, "Drift Switch Index 30": 0.25})
             self.assertTrue(all(r["all_days"] and r["window_start"] == "00:00" and r["window_end"] == "23:59" for r in per.values()))
             # an old saved empty table still gets the pre-filled rows; a saved row replaces the pre-filled one
             autopilot.set_config(store, {"grid": {"per_symbol": {}}}, author="t")
@@ -797,10 +797,25 @@ class DefaultsAndKeepAwakeTests(unittest.TestCase):
             autopilot.set_config(store, {"grid": {"per_symbol": {"Boom 500 Index": {"fixed_lot": 3.0, "all_days": True}}}}, author="t")
             grid = autopilot.get_config(store)["grid"]
             self.assertEqual(grid["per_symbol"]["Boom 500 Index"]["fixed_lot"], 3.0)
-            self.assertEqual(grid["per_symbol"]["Crash 500 Index"]["fixed_lot"], 25.0)
+            self.assertEqual(grid["per_symbol"]["Crash 500 Index"]["fixed_lot"], 0.5)
             effective = G.for_symbol(grid, "Crash 500 Index")
-            self.assertEqual((effective["fixed_lot"], effective["days"], effective["window_end"]), (25.0, list(range(7)), "23:59"))
+            self.assertEqual((effective["fixed_lot"], effective["days"], effective["window_end"]), (0.5, list(range(7)), "23:59"))
             self.assertTrue(G.session(datetime(2026, 12, 6, 14, 0, tzinfo=UTC), effective)["allow_new"])   # a Sunday afternoon
+
+    def test_rows_saved_with_the_first_pre_filled_lots_move_to_the_new_ones_but_the_operators_own_rows_stay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store, _, _ = base.build(temp, {"XAUUSD": base.rising("XAUUSD")})
+            row = lambda lot, **over: {"fixed_lot": lot, "window_start": "00:00", "window_end": "23:59", "hard_close": "23:59", "all_days": True, **over}
+            autopilot.set_config(store, {"grid": {"per_symbol": {
+                "Boom 500 Index": row(12), "Crash 500 Index": row(25.0), "Volatility 10 Index": row(25, window_end="20:00"),   # the last was edited
+                "Drift Switch Index 10": row(7.0)}}}, author="t")                                                               # and this one is the operator's
+            per = autopilot.get_config(store)["grid"]["per_symbol"]
+            self.assertEqual(per["Boom 500 Index"]["fixed_lot"], 0.5)                       # untouched old row: the new recommendation
+            self.assertEqual(per["Crash 500 Index"]["fixed_lot"], 0.5)
+            self.assertEqual((per["Volatility 10 Index"]["fixed_lot"], per["Volatility 10 Index"]["window_end"]), (25, "20:00"))   # kept
+            self.assertEqual(per["Drift Switch Index 10"]["fixed_lot"], 7.0)                # kept
+            self.assertEqual(per["Drift Switch Index 20"]["fixed_lot"], 0.25)               # no saved row: the default
+            self.assertEqual(G.merged_per_symbol(None)["Volatility 10 Index"]["fixed_lot"], 1.0)
 
     def test_a_synthetic_index_runs_a_simulated_cycle_on_a_sunday_with_nothing_to_set(self):
         folder = tempfile.TemporaryDirectory()
@@ -823,7 +838,7 @@ class DefaultsAndKeepAwakeTests(unittest.TestCase):
             engine.tick()
         state = json.loads(store.state_get(f"grid:sim:{symbol}:x1.5"))
         self.assertIsNotNone(state["cycle"])                                          # started on a Sunday, with the pre-filled window
-        self.assertEqual(state["cycle"]["lot"], 25.0)                                 # and the pre-filled lot
+        self.assertEqual(state["cycle"]["lot"], 0.5)                                  # and the pre-filled lot
 
     def test_the_computer_is_kept_awake_while_the_real_grid_is_on_even_with_the_automatic_orders_off(self):
         from trading_pro.autopilot import AutopilotRunner
