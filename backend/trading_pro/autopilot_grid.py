@@ -302,8 +302,11 @@ class GridEngine:
         store, pilot = self.store, self.pilot
         live, booked = self._members(state, view)
         request = self._get("grid:close_request")
-        if request and live:  # the operator asked, with the button, to close the cycle now
-            self._put("grid:close_request", None)
+        # The operator asked, with the button, to close the open cycles now. Every instrument's cycle answers the same request once
+        # (a request older than the cycle is not for it), so that two grids are both closed, not only the first one looked at.
+        if (request and live and request.get("at", "") >= state["started_at"]
+                and request.get("at", "") > (self._get(f"grid:close_done:{symbol}") or "")):
+            self._put(f"grid:close_done:{symbol}", request["at"])
             self._close_real(symbol, state, live, "fermé à la main", round(sum(p["profit"] for p in live), 2))
             if not any(o.get("basket_id") == state["id"] for o in store.open_orders()):
                 self._finish_real(symbol, grid, state, day, now)

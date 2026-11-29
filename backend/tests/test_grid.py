@@ -305,7 +305,7 @@ class FakeBroker:
 
     def grid_view(self, symbol, offset_hours=0.0):
         rows = []
-        for p in self.positions:
+        for p in [p for p in self.positions if p.get("symbol", symbol) == symbol]:
             gain = p["volume"] * self.vpu * ((self.bid - p["price_open"]) if p["side"] == "BUY" else (p["price_open"] - self.ask))
             rows.append({**p, "price_current": self.bid, "profit": round(gain, 2)})
         return {"bid": self.bid, "ask": self.ask, "vpu": self.vpu, "equity": 10000.0, "digits": 2, "volume_min": 0.01, "volume_step": 0.01,
@@ -320,7 +320,7 @@ class FakeBroker:
         self.next += 1
         lot = kw["basket"]["member_lot"]
         self.positions.append({"ticket": ticket, "side": kw["side"], "volume": lot, "price_open": price, "sl": 0.0, "tp": 1.0,
-                               "time": len(self.positions) + ticket})
+                               "time": len(self.positions) + ticket, "symbol": kw["symbol"]})
         stop = price - kw["plan"]["stop_distance"] if buy else price + kw["plan"]["stop_distance"]
         store.record_order(decision_id=kw["decision_id"], symbol=kw["symbol"], arm=kw["arm"], side=kw["side"], volume=lot, ticket=ticket,
                            position_ticket=ticket, state="open", entry=price, stop_loss=stop, take_profit=price * 2, opened_at=kw["now"],
@@ -744,15 +744,31 @@ class CloseRequestTests(RealGridTests):
     def test_the_button_closes_the_open_cycle_and_the_grid_does_not_restart(self):
         self.tick()
         self.assertEqual(self.state()["sent"], 1)
-        self.store.state_set("grid:close_request", json.dumps({"author": "t"}))
+        self.store.state_set("grid:close_request", json.dumps({"author": "t", "at": (self.clock["now"] + timedelta(seconds=5)).isoformat()}))
         autopilot.set_config(self.store, {"grid": {"enabled": False}}, author="t")      # what the "stop and close" button does
         self.tick()
         self.assertEqual(self.broker.closed[-1][1], "grid fermé à la main")
         self.assertIsNone(self.state())
         self.assertEqual(self.store.grid_cycles(kind="real")[0]["reason"], "fermé à la main")
-        self.assertFalse(self.store.state_get("grid:close_request"))
         self.tick(seconds=120)
         self.assertIsNone(self.state())                                                  # switched off: no new cycle
+
+    def test_one_close_request_closes_the_cycle_of_every_instrument_and_never_a_later_one(self):
+        autopilot.set_config(self.store, {"grid": {"symbols": ["XAUUSD", "Volatility 10 Index"], "enabled": True}}, author="t")
+        self.engine._put("grid:real:XAUUSD", None)
+        self.tick()
+        self.assertEqual(sorted(json.loads(self.store.state_get(f"grid:real:{s}"))["sent"] for s in ("XAUUSD", "Volatility 10 Index")), [1, 1])
+        request_at = (self.clock["now"] + timedelta(seconds=5)).isoformat()
+        self.store.state_set("grid:close_request", json.dumps({"author": "t", "at": request_at}))
+        self.tick()                                                                   # one pass of the pilot
+        self.assertEqual(len(self.broker.closed), 2)                                  # both instruments were closed by the one request
+        self.assertTrue(all(c[1] == "grid fermé à la main" for c in self.broker.closed))
+        self.assertEqual(self.store.state_get("grid:real:XAUUSD") or "", "")
+        self.assertEqual(self.store.state_get("grid:real:Volatility 10 Index") or "", "")
+        # a cycle that starts after the request is not closed by it
+        self.tick(seconds=130)
+        self.assertEqual(len(self.broker.closed), 2)
+        self.assertEqual(self.state()["sent"], 1)
 
     def test_stopping_without_closing_lets_the_open_cycle_end_by_itself(self):
         self.tick()

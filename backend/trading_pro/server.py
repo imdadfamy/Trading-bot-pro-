@@ -169,7 +169,8 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                     if action == "start" and service.store.killed(for_grid=True):  # starting the grid is the deliberate act that lifts an emergency stop
                         service.store.release_killed(author=author, reason="grid started")
                     if action == "stop_close":  # the cycle that is open is closed at market by the pilot's next pass
-                        service.store.state_set("grid:close_request", json.dumps({"author": author}))
+                        from datetime import datetime, timezone
+                        service.store.state_set("grid:close_request", json.dumps({"author": author, "at": datetime.now(timezone.utc).isoformat()}))
                     service.store.journal.log("autopilot.grid_switched", "global", {"action": action, "author": author})
                     return self._json(200, {"action": action, "status": autopilot.status(service.store)})
                 except (PermissionError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
