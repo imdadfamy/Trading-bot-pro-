@@ -571,6 +571,9 @@ class PerInstrumentTests(unittest.TestCase):
 
     def test_the_instrument_settings_are_validated(self):
         self.assertIsNone(G.grid_error({"per_symbol": {"Boom 500 Index": {"fixed_lot": 1, "all_days": True, "window_start": "00:00"}}}))
+        # a synthetic index is traded in lots of tens or hundreds: the broker's own limit decides, not this setting
+        self.assertIsNone(G.grid_error({"per_symbol": {"Boom 500 Index": {"fixed_lot": 150}}, "lot_max": 500, "fixed_lot": 250}))
+        self.assertIsNotNone(G.grid_error({"per_symbol": {"Boom 500 Index": {"fixed_lot": 200000}}}))
         for bad in ({"X": {"fixed_lot": 0}}, {"X": {"step_atr": 50}}, {"X": {"positions": 1}}, {"X": {"window_end": "9"}},
                     {"X": {"all_days": "yes"}}, {"X": {"unknown": 1}}, {"X": 3}, [1]):
             self.assertIsNotNone(G.grid_error({"per_symbol": bad}), bad)

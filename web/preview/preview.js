@@ -77,6 +77,16 @@ function labeled(container, values) { const section=node("div","stats"); for (co
 function friendly(error) {
   const text = String(error && error.message ? error.message : error);
   if (text.includes("Operator authentication")) return "Clé opérateur manquante ou incorrecte : copie-la depuis la fenêtre noire ouverte par Lancer-Application.bat (elle change à chaque lancement) et colle-la dans le champ « Clé opérateur ».";
+  const gridRange = text.match(/^grid\.(per_symbol\.)?(\w+) must be between (\S+) and (\S+)/);
+  if (gridRange) {
+    const names = { positions: "Nombre de positions", step_atr: "Pas (× ATR)", close_min_positions: "Positions pour fermer au gain", min_gain_pct: "Gain minimal (%)",
+      min_gain_usd: "Gain minimal ($)", day_target_pct: "Objectif du jour (%)", day_target_usd: "Objectif du jour ($)", max_day_loss_pct: "Perte maximale du jour (%)",
+      stop_global_pct: "Stop global (%)", announcement_minutes: "Minutes avant une annonce", lot_base: "Lot de base", lot_base_capital: "Capital du lot de base",
+      lot_per_capital: "Lot par tranche", lot_capital_step: "Tranche de capital", lot_max: "Lot maximal", lot_multiplier: "Multiplicateur de lot", fixed_lot: "Lot fixe",
+      analysis_min_gap_minutes: "Minutes entre deux analyses", max_analyses_per_hour: "Analyses par heure", direction_max_age_minutes: "Âge maximal d'une direction" };
+    const percent = /_pct$/.test(gridRange[2]), shown = v => percent ? `${Number(v) * 100} %` : v;
+    return `Réglage de la grille refusé : « ${names[gridRange[2]] || gridRange[2]} »${gridRange[1] ? " (ligne d'un instrument)" : ""} doit être entre ${shown(gridRange[3])} et ${shown(gridRange[4])}. Rien n'a été enregistré : corrige cette valeur et enregistre à nouveau.`;
+  }
   if (text.startsWith("grid")) return "Réglage de la grille refusé : chaque nombre doit rester dans ses limites (positions de 2 à 10, pas de 0,3 à 10 × ATR, pertes entre 1 et 100 %, heures au format 09:00, fermeture au gain avec au plus autant de positions que la grille).";
   if (text.startsWith("exit_management")) return "Gestion de la sortie refusée : chaque nombre doit rester dans ses limites (point d'entrée de 0,1 à 10, début du stop suiveur de 0,1 à 10, distance de 0,1 à 5, pas minimal de 0 à 1), le stop suiveur a besoin de son début ET de sa distance.";
   if (text.startsWith("instrument_exit")) return "Objectif ou délai par instrument refusé : objectif de 0,5 à 10 fois le stop, délai de 4 à 500 bougies.";

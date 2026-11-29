@@ -81,6 +81,8 @@ async function run() {
   assert.match(message, /Clé opérateur manquante ou incorrecte/);
   assert.match(vm.runInContext('friendly(new Error("autre chose"))', context), /autre chose/);
   assert.match(vm.runInContext('friendly(new Error("grid.positions must be between 2 and 10"))', context), /Réglage de la grille refusé/);
+  assert.match(vm.runInContext('friendly(new Error("grid.per_symbol.fixed_lot must be between 0.01 and 100000"))', context), /« Lot fixe » \(ligne d'un instrument\) doit être entre 0.01 et 100000/);
+  assert.match(vm.runInContext('friendly(new Error("grid.stop_global_pct must be between 0.01 and 1 (or empty)"))', context), /« Stop global \(%\) » doit être entre 1 % et 100 %/);
   assert.match(vm.runInContext('friendly(new Error("instrument_risk must map instrument names"))', context), /Risque ou lot par instrument refusé/);
   assert.match(vm.runInContext('friendly(new Error("exit_management must hold enabled"))', context), /Gestion de la sortie refusée/);
   assert.match(vm.runInContext('friendly(new Error("instrument_exit must map instrument names"))', context), /Objectif ou délai par instrument refusé/);

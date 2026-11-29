@@ -40,8 +40,8 @@ SYMBOL_KEYS = ("fixed_lot", "step_atr", "positions", "window_start", "window_end
 NUMBER_LIMITS = {
     "positions": (2, 10), "step_atr": (0.3, 10), "close_min_positions": (1, 10), "min_gain_pct": (0, 0.05), "min_gain_usd": (0, 100000),
     "day_target_pct": (0.0001, 1), "day_target_usd": (1, 10_000_000), "max_day_loss_pct": (0.01, 1), "stop_global_pct": (0.01, 1),
-    "announcement_minutes": (0, 240), "lot_base": (0.01, 100), "lot_base_capital": (1, 10_000_000), "lot_per_capital": (0, 100),
-    "lot_capital_step": (1, 10_000_000), "lot_max": (0.01, 100), "lot_multiplier": (0.1, 10), "fixed_lot": (0.01, 100),
+    "announcement_minutes": (0, 240), "lot_base": (0.01, 100000), "lot_base_capital": (1, 10_000_000), "lot_per_capital": (0, 100),
+    "lot_capital_step": (1, 10_000_000), "lot_max": (0.01, 100000), "lot_multiplier": (0.1, 10), "fixed_lot": (0.01, 100000),
     "analysis_min_gap_minutes": (1, 60), "max_analyses_per_hour": (1, 600), "direction_max_age_minutes": (1, 60)}
 NULLABLE = {"min_gain_pct", "min_gain_usd", "day_target_pct", "day_target_usd", "fixed_lot"}
 TIME_KEYS = ("window_start", "window_end", "hard_close")
