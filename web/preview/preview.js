@@ -81,7 +81,7 @@ function friendly(error) {
   if (gridRange) {
     const names = { positions: "Nombre de positions", step_atr: "Pas (× ATR)", close_min_positions: "Positions pour fermer au gain", min_gain_pct: "Gain minimal (%)",
       min_gain_usd: "Gain minimal ($)", day_target_pct: "Objectif du jour (%)", day_target_usd: "Objectif du jour ($)", max_day_loss_pct: "Perte maximale du jour (%)",
-      stop_global_pct: "Stop global (%)", announcement_minutes: "Minutes avant une annonce", lot_base: "Lot de base", lot_base_capital: "Capital du lot de base",
+      stop_global_pct: "Stop global (%)", max_open_risk_pct: "Plafond de risque des grilles (%)", announcement_minutes: "Minutes avant une annonce", lot_base: "Lot de base", lot_base_capital: "Capital du lot de base",
       lot_per_capital: "Lot par tranche", lot_capital_step: "Tranche de capital", lot_max: "Lot maximal", lot_multiplier: "Multiplicateur de lot", fixed_lot: "Lot fixe",
       analysis_min_gap_minutes: "Minutes entre deux analyses", max_analyses_per_hour: "Analyses par heure", direction_max_age_minutes: "Âge maximal d'une direction" };
     const percent = /_pct$/.test(gridRange[2]), shown = v => percent ? `${Number(v) * 100} %` : v;
@@ -774,6 +774,7 @@ function settingsPage() {
       ["close_min_positions","Fermer au gain seulement quand ce nombre de positions est ouvert (le même que ci-dessus = grille pleine)","number"],
       ["min_gain_pct","Gain minimal pour fermer un cycle (% du capital, vide = aucun)","pct"],["min_gain_usd","… ou en dollars (le plus grand des deux compte)","number"],
       ["day_target_pct","Objectif du jour (% du capital, vide = aucun)","pct"],["day_target_usd","… ou en dollars (le premier atteint arrête la grille pour la journée)","number"],
+      ["max_open_risk_pct","Plafond de risque de toutes les grilles ensemble (% du capital, vide = automatique : chaque instrument à son stop global)","pct"],
       ["max_day_loss_pct","Perte maximale du jour (% du capital)","pct"],["stop_global_pct","Stop global d'un cycle (% du capital) : tout est fermé, et c'est aussi le stop d'urgence chez le courtier","pct"],
       ["window_start","Début de fenêtre (heure de Paris, ex. 01:00)","text"],["window_end","Fin de fenêtre : plus de nouvelle position ni de nouveau cycle (ex. 09:00)","text"],["hard_close","Fermeture forcée d'un cycle encore ouvert (ex. 13:00)","text"],
       ["announcement_minutes","Minutes avant une annonce américaine pour tout fermer","number"],
@@ -847,7 +848,7 @@ function settingsPage() {
         if(num(r.lot)!==null)own.fixed_lot=num(r.lot);if(num(r.step)!==null)own.step_atr=num(r.step);if(num(r.positions)!==null)own.positions=num(r.positions);
         if(r.start.value.trim())own.window_start=r.start.value.trim();if(r.end.value.trim())own.window_end=r.end.value.trim();if(r.hard.value.trim())own.hard_close=r.hard.value.trim();
         if(r.all.checked)own.all_days=true;if(Object.keys(own).length)patch.grid.per_symbol[r.name]=own;});
-      const nullable=["min_gain_pct","min_gain_usd","day_target_pct","day_target_usd","fixed_lot"];
+      const nullable=["min_gain_pct","min_gain_usd","day_target_pct","day_target_usd","fixed_lot","max_open_risk_pct"];
       for(const [key,f] of Object.entries(gridFields)){const raw=f.input.value.trim();
         if(f.kind==="text")patch.grid[key]=key==="sim_steps"?raw.split(",").map(s=>s.trim()).filter(Boolean).map(Number):raw;
         else if(raw===""){if(nullable.includes(key))patch.grid[key]=null;}

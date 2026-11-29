@@ -389,9 +389,8 @@ class GridEngine:
         plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1,
                 "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
         limits = pilot.limits_provider()
-        # the grid's own risk cap: one global stop for each instrument it works, counted apart from the single orders' cap
-        limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"],
-                         max_open_risk=grid["stop_global_pct"] * max(1, len(grid["symbols"])) + 0.01)
+        # the grid's own risk cap, counted apart from the single orders' cap (see grid.open_risk_cap)
+        limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"], max_open_risk=G.open_risk_cap(grid))
         member = str(uuid.uuid5(uuid.UUID(state["id"]), f"grid-{state['sent']}"))
         basket = {"id": state["id"], "n": grid["positions"], "tickets": [p["ticket"] for p in live], "member_lot": state["lot"]}
         with pilot._lock:

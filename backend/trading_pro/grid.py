@@ -22,6 +22,8 @@ DEFAULT_GRID = {
     "min_gain_pct": 0.001, "min_gain_usd": None,   # minimum total gain to close a cycle (the larger of the two when both are set)
     "day_target_pct": 0.005, "day_target_usd": None,  # target of the day: the grid stops for the day at the first reached
     "max_day_loss_pct": 0.50,    # loss of the day (share of the capital at the start of the day) that stops the grid
+    "max_open_risk_pct": None,   # cap on the risk of ALL the grids together (share of the capital); None = automatic: every grid at its global stop,
+                                 # with the extra margin the risk engine adds on the dangerous side of Boom and Crash, plus 1 %
     "stop_global_pct": 0.15,     # loss of one cycle (share of the capital) that closes everything; also the broker-side emergency stop
     "window_start": "01:00", "window_end": "09:00", "hard_close": "13:00",  # Paris time
     "days": [0, 1, 2, 3, 4],     # Paris weekdays (Monday = 0)
@@ -43,11 +45,19 @@ DEFAULT_GRID = {
 SYMBOL_KEYS = ("fixed_lot", "step_atr", "positions", "window_start", "window_end", "hard_close", "all_days")
 NUMBER_LIMITS = {
     "positions": (2, 10), "step_atr": (0.3, 10), "close_min_positions": (1, 10), "min_gain_pct": (0, 0.05), "min_gain_usd": (0, 100000),
-    "day_target_pct": (0.0001, 1), "day_target_usd": (1, 10_000_000), "max_day_loss_pct": (0.01, 1), "stop_global_pct": (0.01, 1),
+    "day_target_pct": (0.0001, 1), "day_target_usd": (1, 10_000_000), "max_day_loss_pct": (0.01, 1), "stop_global_pct": (0.01, 1), "max_open_risk_pct": (0.01, 10),
     "announcement_minutes": (0, 240), "lot_base": (0.01, 100000), "lot_base_capital": (1, 10_000_000), "lot_per_capital": (0, 100),
     "lot_capital_step": (1, 10_000_000), "lot_max": (0.01, 100000), "lot_multiplier": (0.1, 10), "fixed_lot": (0.01, 100000),
     "analysis_min_gap_minutes": (1, 60), "max_analyses_per_hour": (1, 600), "direction_max_age_minutes": (1, 60)}
-NULLABLE = {"min_gain_pct", "min_gain_usd", "day_target_pct", "day_target_usd", "fixed_lot"}
+NULLABLE = {"min_gain_pct", "min_gain_usd", "day_target_pct", "day_target_usd", "fixed_lot", "max_open_risk_pct"}
+
+
+def open_risk_cap(grid: dict) -> float:
+    """The risk the grids may carry together, as a share of the capital: the operator's value, or enough for every ticked instrument to
+    sit at its global stop at the same time (the risk engine counts 50 % more on the dangerous side of a spike index, hence 1.5)."""
+    if grid.get("max_open_risk_pct") is not None:
+        return float(grid["max_open_risk_pct"])
+    return grid["stop_global_pct"] * 1.5 * max(1, len(grid["symbols"])) + 0.01
 TIME_KEYS = ("window_start", "window_end", "hard_close")
 
 

@@ -78,6 +78,18 @@ class PureTests(unittest.TestCase):
         self.assertAlmostEqual(2600.0 - far * 1300.0, 2600.0 * 0.6)               # a SELL target stays positive
         self.assertEqual(G.far_reward(100.0, 0.0), 20.0)
 
+    def test_the_risk_cap_of_the_grids_covers_every_ticked_instrument_unless_the_operator_sets_it(self):
+        one = {**GRID, "symbols": ["XAUUSD"], "stop_global_pct": 0.15}
+        two = {**GRID, "symbols": ["Boom 500 Index", "Crash 500 Index"], "stop_global_pct": 0.2}
+        self.assertAlmostEqual(G.open_risk_cap(one), 0.235)                          # 15 % x 1.5 + 1 %
+        self.assertAlmostEqual(G.open_risk_cap(two), 0.61)                           # both at their 20 % stop, with the spike margin
+        self.assertEqual(G.open_risk_cap({**two, "max_open_risk_pct": 0.9}), 0.9)    # the operator's own cap wins
+        self.assertEqual(G.open_risk_cap({**GRID, "symbols": []}), GRID["stop_global_pct"] * 1.5 + 0.01)
+        self.assertIsNone(G.grid_error({"max_open_risk_pct": None}))
+        self.assertIsNone(G.grid_error({"max_open_risk_pct": 0.8}))
+        self.assertIsNotNone(G.grid_error({"max_open_risk_pct": 0}))
+        self.assertIsNotNone(G.grid_error({"max_open_risk_pct": 11}))
+
     def cycle(self, side="BUY", entries=None, **kw):
         c = G.new_cycle(side, 6.0, 0.2, 10000.0, 4000.0, at(2, 3))
         if entries:
@@ -362,7 +374,7 @@ class RealGridTests(unittest.TestCase):
         # the cycle's own limits replace the general ones for these orders only
         limits = self.broker.sent[0]["limits"]
         self.assertEqual(limits.max_daily_loss, 0.5)
-        self.assertGreater(limits.max_open_risk, 0.15)
+        self.assertAlmostEqual(limits.max_open_risk, 0.235)                  # the grids' own cap (15 % x 1.5 + 1 %), not the single orders' 3.5 %
         self.assertEqual(Limits().max_daily_loss, 0.02)
         self.tick()                                                          # the price has not moved: nothing happens
         self.assertEqual(self.state()["sent"], 1)
@@ -831,6 +843,26 @@ class CycleThroughTheRealChainTests(ex.Base):
         self.store.set_killed()                                                       # a real emergency stops the grid as well
         report = self.grid_member(fake, 1)
         self.assertEqual((report["state"], report["code"]), ("refused", "stopped"))
+
+    def test_two_grids_on_two_instruments_fit_under_the_automatic_cap_but_not_under_the_old_one(self):
+        # the live case: a gold-like cycle already at its 20 % stop, then a BUY on a spike index (the dangerous side, sized with +50 %)
+        def member(fake, symbol, group, k, cap):
+            price = fake.symbol_info_tick(symbol).ask
+            entries = [(p.price_open, p.volume) for p in fake.positions if p.symbol == symbol] + [(price, 0.1)]
+            distance = G.safe_distance(price, abs(price - G.emergency_stop("BUY", entries, 100.0, 0.2 * 10000.0)))
+            plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1, "max_age_seconds": 3600}
+            basket = {"id": group, "n": 5, "tickets": [p.ticket for p in fake.positions if p.symbol == symbol], "member_lot": 0.1}
+            return self.executor(fake).send(self.store, decision_id=f"{symbol[:5]}-{k}", symbol=symbol, side="BUY", arm="grid:director",
+                                            plan=plan, limits=Limits(max_daily_loss=0.5, max_open_risk=cap, max_spread=0.0), risk=ex.RISK,
+                                            ai_spend=0, offset_hours=0.0, now=utcnow(), halt=None, rationale="grid", basket=basket)
+        gold, spike = "00000000-0000-0000-0000-0000000000c1", "00000000-0000-0000-0000-0000000000c2"
+        old, automatic = 0.2 * 2 + 0.01, G.open_risk_cap({**GRID, "symbols": ["XAUUSD", "Crash 500 Index"], "stop_global_pct": 0.2})
+        fake = SeqMT5()
+        self.assertEqual(member(fake, "XAUUSD", gold, 0, old)["state"], "open")
+        refused = member(fake, "Crash 500 Index", spike, 0, old)
+        self.assertEqual((refused["state"], refused["code"]), ("refused", "fixed_lot"))     # what the live journal shows
+        self.assertEqual(member(fake, "Crash 500 Index", spike, 1, automatic)["state"], "open")   # the automatic cap lets both work
+        self.assertEqual(sorted({p.symbol for p in fake.positions}), ["Crash 500 Index", "XAUUSD"])
 
     def test_a_second_grid_cycle_on_the_same_instrument_is_still_refused(self):
         fake = SeqMT5()
