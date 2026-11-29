@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 DEFAULT_GRID = {
     "enabled": False,            # REAL demo orders: off by default, switched on by the operator
     "simulate": True,            # simulated grids on the real bars, no order at all
+    "single_orders": "keep",     # what the single orders do on an instrument while the real grid works it: "keep" (both) or "pause"
     "symbols": ["XAUUSD"],
     "positions": 5,
     "step_atr": 1.5,             # step between two entries = step_atr x ATR(14), fixed when the cycle starts
@@ -57,6 +58,8 @@ def grid_error(item) -> str | None:
     for key in ("enabled", "simulate", "sim_coin"):
         if key in item and not isinstance(item[key], bool):
             return f"grid.{key} must be true or false"
+    if item.get("single_orders", "keep") not in ("keep", "pause"):
+        return "grid.single_orders must be keep or pause"
     symbols = item.get("symbols", [])
     if not isinstance(symbols, list) or len(symbols) > 12 or any(not isinstance(s, str) or not 1 <= len(s) <= 60 for s in symbols):
         return "grid.symbols must be a list of at most 12 instrument names"

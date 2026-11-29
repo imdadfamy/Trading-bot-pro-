@@ -337,8 +337,8 @@ class GridEngine:
         store, pilot = self.store, self.pilot
         mode_ok = get_mode(store) == "demo_auto" and grid["enabled"]
         sess = G.session(now, grid)
-        if not (mode_ok and sess["allow_new"]) or any(o["symbol"] == symbol for o in store.open_orders()):
-            return  # an order of the single-position system is still open on this instrument: wait for it
+        if not (mode_ok and sess["allow_new"]) or any(o["symbol"] == symbol and o.get("basket_id") for o in store.open_orders()):
+            return  # another grid cycle is still open on this instrument (single orders are independent and do not matter here)
         backoff = self._get(f"grid:backoff:{symbol}")
         if backoff and now.isoformat() < backoff:
             return
@@ -388,7 +388,9 @@ class GridEngine:
         plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1,
                 "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
         limits = pilot.limits_provider()
-        limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"], max_open_risk=grid["stop_global_pct"] + limits.max_open_risk)
+        # the grid's own risk cap: one global stop for each instrument it works, counted apart from the single orders' cap
+        limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"],
+                         max_open_risk=grid["stop_global_pct"] * max(1, len(grid["symbols"])) + 0.01)
         member = str(uuid.uuid5(uuid.UUID(state["id"]), f"grid-{state['sent']}"))
         basket = {"id": state["id"], "n": grid["positions"], "tickets": [p["ticket"] for p in live], "member_lot": state["lot"]}
         with pilot._lock:

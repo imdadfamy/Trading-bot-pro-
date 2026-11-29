@@ -282,7 +282,12 @@ class Executor:
                 mt5.symbol_select(symbol, True)
             mine = self._ours(mt5)
             members = set(basket["tickets"]) if basket else set()  # the positions of the grid cycle being built are not "in the way"
-            if any(p.symbol == symbol and getattr(p, "ticket", None) not in members for p in mine):
+            grouped = {o["position_ticket"] for o in store.open_orders() if o.get("basket_id")}
+            # A single order and a grid cycle are independent systems: each one only meets, and counts the risk of, its own kind
+            # (one single position per instrument; one grid cycle per instrument), so both can work the same instrument.
+            same_kind = [p for p in mine if (getattr(p, "ticket", None) in grouped) == bool(basket)
+                         and getattr(p, "ticket", None) not in members]
+            if any(p.symbol == symbol for p in same_kind):
                 raise Refused("position_open", f"A position of the project is already open on {symbol}")
             offset = offset_hours * 3600
             # The cycle's clock is a few seconds old by now (model calls, connection): the quote's age is measured against
@@ -292,7 +297,7 @@ class Executor:
             now = max(now, utcnow())  # the liveness wait may have taken a few seconds more
             equity = float(getattr(account, "equity", None) or getattr(account, "balance", 0))
             daily_start = self._daily_start_equity(mt5, account, now, offset)
-            open_risk = self._open_risk(mt5, mine, equity, limits.max_open_risk)
+            open_risk = self._open_risk(mt5, same_kind, equity, limits.max_open_risk)  # the cycle being built will be re-stopped as one
 
             buy = side == "BUY"
             point = float(info.point)

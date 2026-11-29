@@ -668,8 +668,8 @@ class Autopilot:
     def _execute_arms(self, symbol, cycle_id, plan, step, config, summary, now) -> None:
         """Send the decision of the first execution arm that opened a BUY/SELL this cycle. One order per symbol."""
         grid = config.get("grid") or {}
-        if grid.get("enabled") and symbol in grid.get("symbols", []):
-            summary["orders"] = {"all": "grid"}  # the real grid works this instrument: no single order beside it
+        if grid.get("enabled") and symbol in grid.get("symbols", []) and grid.get("single_orders") == "pause":
+            summary["orders"] = {"all": "grid"}  # the operator chose that the real grid works this instrument alone
             return
         traded = config.get("traded_symbols")
         if traded is not None and symbol not in traded:
@@ -679,7 +679,7 @@ class Autopilot:
             rows = {r["arm"]: dict(r) for r in db.execute(
                 "SELECT decision_id, arm, action, detail FROM decisions WHERE cycle_id=? "
                 "AND status IN ('open','skipped_open')", (cycle_id,))}
-        here = [o for o in self.store.open_orders() if o["symbol"] == symbol]
+        here = [o for o in self.store.open_orders() if o["symbol"] == symbol and not o.get("basket_id")]  # a grid cycle is not a single position
         if here:  # a real position of the project is open on this instrument: it lives on its broker-side stop
             self._opposite_signal(symbol, here[0], rows, config, summary, now)
             return

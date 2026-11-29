@@ -751,11 +751,14 @@ function settingsPage() {
     const pctNow=v=>v==null?"":Number((v*100).toFixed(4));
     const gd=cfg.grid||{};const gridBox=node("div","symbol-checks basket-box");
     append(gridBox,node("div","label","Grille (or) : cycles de positions enchaînés, fermés ensemble"),
-      node("small","","Le directeur choisit le sens. Une première position est ouverte, puis une de plus chaque fois que le prix s'éloigne d'un pas (jusqu'au nombre choisi). Quand toutes sont ouvertes et que le total est en gain, tout est fermé et un nouveau cycle repart aussitôt, dans la fenêtre horaire (heure de Paris). Chaque position est protégée chez le courtier par un stop d'urgence commun, resserré à chaque ajout. Réglages à part de toutes les autres méthodes. Quand la grille réelle travaille un instrument, l'ordre simple n'y part plus. Compte démo uniquement."));
+      node("small","","Le directeur choisit le sens. Une première position est ouverte, puis une de plus chaque fois que le prix s'éloigne d'un pas (jusqu'au nombre choisi). Quand toutes sont ouvertes et que le total est en gain, tout est fermé et un nouveau cycle repart aussitôt, dans la fenêtre horaire (heure de Paris). Chaque position est protégée chez le courtier par un stop d'urgence commun, resserré à chaque ajout. Réglages à part de toutes les autres méthodes. Les ordres simples et la grille peuvent travailler le même instrument en même temps (un risque ouvert à part pour chacun) ; tu peux choisir de mettre les ordres simples en pause sur ces instruments avec le réglage ci-dessous. Compte démo uniquement."));
     const gridPick=node("div","pick");const gridOn=new Set(gd.symbols||[]);
     const gridChecks=known.map(name=>{const l=node("label","check");const c=node("input");c.type="checkbox";c.checked=gridOn.has(name);c.dataset.symbol=name;append(l,c,node("span","",name));append(gridPick,l);return c;});
     const [gSimLabel,gSim]=checkLabel("Grille simulée : aucun ordre, comparée sur la page Agents IA (pas, hasard)",gd.simulate!==false);
     const [gRealLabel,gReal]=checkLabel("Grille RÉELLE sur le compte démo : remplace l'ordre simple sur les instruments cochés",!!gd.enabled);
+    const singleSelect=node("select");[["keep","Les ordres simples continuent sur cet instrument, en même temps que la grille"],["pause","Les ordres simples s'arrêtent sur cet instrument tant que la grille réelle le travaille"]].forEach(([v,t])=>{const o=node("option","",t);o.value=v;append(singleSelect,o);});
+    singleSelect.value=gd.single_orders==="pause"?"pause":"keep";
+    const singleLabel=node("label","","Ordres simples pendant que la grille réelle travaille un instrument");append(singleLabel,singleSelect);
     const gridFlags=node("div","pick");append(gridFlags,gSimLabel,gRealLabel);
     const gridDefs=[["positions","Nombre de positions (2 à 10)","number"],["step_atr","Pas entre les positions (× la volatilité ATR)","number"],
       ["close_min_positions","Fermer au gain seulement quand ce nombre de positions est ouvert (le même que ci-dessus = grille pleine)","number"],
@@ -771,7 +774,7 @@ function settingsPage() {
     const gridFields={};const gridForm=node("div","form-group");
     gridDefs.forEach(([key,label,kind])=>{const current=kind==="pct"?pctNow(gd[key]):(Array.isArray(gd[key])?gd[key].join(", "):gd[key]);
       const [box,input]=formLabel(label,kind==="text"?"text":"number",current==null?"":current);if(kind!=="text")input.step="any";gridFields[key]={input,kind};append(gridForm,box);});
-    append(gridBox,node("div","label","Instruments de la grille"),gridPick,gridFlags,gridForm);
+    append(gridBox,node("div","label","Instruments de la grille"),gridPick,gridFlags,singleLabel,gridForm);
     // the grid's own lot, step and window for one instrument (empty = the general grid setting above)
     append(gridBox,node("div","label","Réglages de la grille propres à un instrument"),
       node("small","","Pour tester la grille sur un autre instrument que l'or, coche-le ci-dessus puis règle ici son lot (la table de lots du plan est pensée pour l'or) et, pour un indice synthétique qui ne ferme jamais, une fenêtre de 00:00 à 23:59 avec 7 jours sur 7. Une case vide veut dire : comme le réglage général de la grille."));
@@ -828,7 +831,7 @@ function settingsPage() {
       for(const f of ["model_every_minutes","horizon_bars","stop_atr_multiple","reward_multiple","skill_pack_size"])patch[f]=Number(fields[f].value);
       if(!patch.symbols.length){pilotNote.textContent="Coche au moins un instrument à analyser.";return;}
       patch.model_variants=fields.model_variants.value.split(",").map(s=>s.trim()).filter(Boolean);
-      patch.grid={enabled:gReal.checked,simulate:gSim.checked,symbols:gridChecks.filter(c=>c.checked).map(c=>c.dataset.symbol)};
+      patch.grid={enabled:gReal.checked,simulate:gSim.checked,single_orders:singleSelect.value,symbols:gridChecks.filter(c=>c.checked).map(c=>c.dataset.symbol)};
       patch.grid.per_symbol={};
       gsRows.forEach(r=>{const own={};const num=i=>i.value.trim()===""?null:Number(i.value);
         if(num(r.lot)!==null)own.fixed_lot=num(r.lot);if(num(r.step)!==null)own.step_atr=num(r.step);if(num(r.positions)!==null)own.positions=num(r.positions);

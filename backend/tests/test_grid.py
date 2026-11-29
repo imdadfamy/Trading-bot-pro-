@@ -419,7 +419,7 @@ class RealGridTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.broker.closed[-1][1], "grid perte du jour")
 
-    def test_nothing_new_starts_when_off_killed_outside_the_window_or_with_a_single_position_open(self):
+    def test_nothing_new_starts_when_off_killed_outside_the_window_and_a_single_order_does_not_hold_it_back(self):
         autopilot.set_mode(self.store, "observe", author="t")
         self.tick()
         self.assertIsNone(self.state())
@@ -435,10 +435,7 @@ class RealGridTests(unittest.TestCase):
         self.store.record_order(decision_id="old", symbol="XAUUSD", arm="forced:director", side="BUY", state="open",
                                 opened_at=at(2, 2, 0), volume=0.1, position_ticket=9, entry=4000.0, stop_loss=3990.0, take_profit=4020.0)
         self.tick()
-        self.assertIsNone(self.state())                                      # the single order of the old system is still there
-        self.store.close_order("old", state="closed", profit=0.0, reason="x", now=at(2, 3, 0))
-        self.tick()
-        self.assertIsNotNone(self.state())
+        self.assertIsNotNone(self.state())                                   # an open single order does not hold the grid back
 
     def test_the_end_of_the_window_stops_additions_and_the_hard_close_ends_the_cycle(self):
         self.tick()
@@ -495,16 +492,22 @@ class RealGridTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.state()["sent"], 2)
 
-    def test_the_single_order_system_leaves_the_instrument_while_the_real_grid_works_it(self):
-        config = autopilot.get_config(self.store)
+    def test_single_orders_keep_working_beside_the_real_grid_unless_the_operator_pauses_them(self):
+        plan = {"stop_distance": 1.0, "reward_multiple": 2.0, "horizon_bars": 48}
         summary = {}
-        self.pilot._execute_arms("XAUUSD", "c", {"stop_distance": 1.0, "reward_multiple": 2.0, "horizon_bars": 48}, 300, config, summary, at(2, 3))
-        self.assertEqual(summary["orders"], {"all": "grid"})
-        autopilot.set_config(self.store, {"grid": {"enabled": False}}, author="t")
+        self.pilot._execute_arms("XAUUSD", "c", plan, 300, autopilot.get_config(self.store), summary, at(2, 3))
+        self.assertNotEqual(summary.get("orders"), {"all": "grid"})                       # the default: both work the instrument
+        self.assertEqual(autopilot.get_config(self.store)["grid"]["single_orders"], "keep")
+        autopilot.set_config(self.store, {"grid": {"single_orders": "pause"}}, author="t")
         summary = {}
-        self.pilot._execute_arms("XAUUSD", "c", {"stop_distance": 1.0, "reward_multiple": 2.0, "horizon_bars": 48}, 300,
-                                 autopilot.get_config(self.store), summary, at(2, 3))
+        self.pilot._execute_arms("XAUUSD", "c", plan, 300, autopilot.get_config(self.store), summary, at(2, 3))
+        self.assertEqual(summary["orders"], {"all": "grid"})                              # paused on the operator's choice
+        autopilot.set_config(self.store, {"grid": {"enabled": False}}, author="t")        # a stopped grid never pauses anything
+        summary = {}
+        self.pilot._execute_arms("XAUUSD", "c", plan, 300, autopilot.get_config(self.store), summary, at(2, 3))
         self.assertNotEqual(summary.get("orders"), {"all": "grid"})
+        with self.assertRaises(ValueError):
+            autopilot.set_config(self.store, {"grid": {"single_orders": "stop"}}, author="t")
 
     def test_the_interface_status_shows_the_cycle_and_the_day(self):
         self.tick()
@@ -673,6 +676,67 @@ class CloseRequestTests(RealGridTests):
         self.tick()
         self.assertIsNone(self.state())                                                  # and the cycle closes at gain by itself
         self.assertEqual(self.broker.closed[-1][1], "grid objectif du cycle")
+
+
+class SeqMT5(ex.AutoMT5):
+    """Every order gets its own ticket, as a real terminal gives."""
+    counter = 1000
+
+    def order_send(self, request):
+        result = super().order_send(request)
+        if result is not None and "position" not in request and result.retcode == 10009:
+            SeqMT5.counter += 1
+            self.positions[-1].ticket = SeqMT5.counter
+            result = NS(retcode=10009, order=SeqMT5.counter, deal=SeqMT5.counter + 1, volume=request["volume"])
+        return result
+
+
+class CycleThroughTheRealChainTests(ex.Base):
+    GROUP = "00000000-0000-0000-0000-0000000000aa"
+
+    def grid_member(self, fake, k, *, lot=0.1, stop_pct=0.15):
+        price = fake.symbol_info_tick("XAUUSD").ask
+        entries = [(p.price_open, p.volume) for p in fake.positions if p.symbol == "XAUUSD"] + [(price, lot)]
+        distance = G.safe_distance(price, abs(price - G.emergency_stop("BUY", entries, 100.0, stop_pct * 10000.0)))
+        plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1, "max_age_seconds": 36 * 3600}
+        limits = Limits(max_daily_loss=0.5, max_open_risk=stop_pct + 0.01, risk_per_trade=0.005, max_positions=7, max_spread=0.0)
+        basket = {"id": self.GROUP, "n": 5, "tickets": [p.ticket for p in fake.positions], "member_lot": lot}
+        return self.executor(fake).send(self.store, decision_id=f"grid-{k}", symbol="XAUUSD", side="BUY", arm="grid:director", plan=plan,
+                                        limits=limits, risk=ex.RISK, ai_spend=0, offset_hours=0.0, now=utcnow(), halt=None,
+                                        rationale="grid", basket=basket)
+
+    def test_every_position_of_a_cycle_passes_the_real_chain_not_only_the_first(self):
+        fake = SeqMT5()
+        reports = [self.grid_member(fake, k) for k in range(5)]
+        self.assertEqual([r["state"] for r in reports], ["open"] * 5)              # the capacity check counted the cycle once, not per member
+        self.assertEqual(len(fake.positions), 5)
+        self.assertEqual({o["basket_id"] for o in self.store.open_orders()}, {self.GROUP})
+        self.assertEqual(len(self.store.open_orders()), 5)
+
+    def test_a_single_order_and_a_grid_cycle_can_work_the_same_instrument_with_their_own_risk_caps(self):
+        fake = SeqMT5()
+        for k in range(3):
+            self.assertEqual(self.grid_member(fake, k)["state"], "open")           # the cycle risks 15 % at its emergency stop
+        single = self.executor(fake).send(self.store, decision_id="single-1", symbol="XAUUSD", side="BUY", arm="forced:director",
+                                          plan=ex.PLAN, limits=Limits(), risk=ex.RISK, ai_spend=0, offset_hours=0.0, now=utcnow(),
+                                          halt=None, rationale="single")
+        self.assertEqual(single["state"], "open")                                   # the single order's 1 % cap does not count the grid's risk
+        again = self.executor(fake).send(self.store, decision_id="single-2", symbol="XAUUSD", side="BUY", arm="forced:director",
+                                         plan=ex.PLAN, limits=Limits(), risk=ex.RISK, ai_spend=0, offset_hours=0.0, now=utcnow(),
+                                         halt=None, rationale="single")
+        self.assertEqual((again["state"], again["code"]), ("refused", "position_open"))   # still one single position per instrument
+        self.assertEqual(self.grid_member(fake, 3)["state"], "open")                # and the grid is not held back by the single position
+        self.assertEqual(len(fake.positions), 5)
+
+    def test_a_second_grid_cycle_on_the_same_instrument_is_still_refused(self):
+        fake = SeqMT5()
+        self.assertEqual(self.grid_member(fake, 0)["state"], "open")
+        other = {"id": "00000000-0000-0000-0000-0000000000bb", "n": 5, "tickets": [], "member_lot": 0.1}
+        report = self.executor(fake).send(self.store, decision_id="other-0", symbol="XAUUSD", side="BUY", arm="grid:director",
+                                          plan={"stop_distance": 40.0, "reward_multiple": 20.0, "horizon_bars": 1, "max_age_seconds": 3600},
+                                          limits=Limits(max_daily_loss=0.5, max_open_risk=0.16, max_spread=0.0), risk=ex.RISK, ai_spend=0,
+                                          offset_hours=0.0, now=utcnow(), halt=None, rationale="grid", basket=other)
+        self.assertEqual((report["state"], report["code"]), ("refused", "position_open"))
 
 
 class ExecutorViewTests(ex.Base):
