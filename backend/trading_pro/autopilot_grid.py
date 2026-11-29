@@ -25,7 +25,8 @@ MEMBER_MAX_AGE_SECONDS = 36 * 3600
 
 
 def grid_config(config: dict) -> dict:
-    return {**G.DEFAULT_GRID, **(config.get("grid") or {})}
+    saved = config.get("grid") or {}
+    return {**G.DEFAULT_GRID, **saved, "per_symbol": {**G.DEFAULT_GRID["per_symbol"], **(saved.get("per_symbol") or {})}}
 
 
 def _parse(text: str) -> datetime:
@@ -272,7 +273,7 @@ class GridEngine:
         pilot, store = self.pilot, self.store
         key = f"grid:real:{symbol}"
         state = self._get(key)
-        mode_ok = get_mode(store) == "demo_auto" and grid["enabled"]
+        mode_ok = bool(grid["enabled"])  # the grid has its own switch: it does not depend on the automatic orders of the other methods
         if state is None and not (mode_ok and sess["allow_new"]):
             return
         if state is not None and state.get("retry_at") and now.isoformat() < state["retry_at"]:
@@ -287,7 +288,7 @@ class GridEngine:
         halt = self._halted(now, grid, symbol, strict=True)
         if state is not None:
             self._follow_real(symbol, config, grid, sess, now, state, view, day, halt, mode_ok)
-        elif not store.killed() and not halt and G.day_finished(day, grid) is None:
+        elif not store.killed(for_grid=True) and not halt and G.day_finished(day, grid) is None:
             self._start_real(symbol, config, grid, now, view, day)
         self._put(f"grid:day:real:{symbol}", day)
 
@@ -316,7 +317,7 @@ class GridEngine:
         cycle = {"side": state["side"], "step": state["step"], "lot": state["lot"], "equity0": state["equity0"], "entries": entries}
         floating_now = round(sum(p["profit"] for p in live), 2)
         day_stop = G.day_finished(day, grid, floating_now) == "perte du jour"
-        allow_new = mode_ok and sess["allow_new"] and not store.killed() and G.day_finished(day, grid, floating_now) is None
+        allow_new = mode_ok and sess["allow_new"] and not store.killed(for_grid=True) and G.day_finished(day, grid, floating_now) is None
         decision = G.decide(cycle, grid, bid=view["bid"], ask=view["ask"], per_unit=view["vpu"], equity=view["equity"],
                             allow_new=allow_new, hold_ok=sess["hold_ok"], halted=bool(halt), max_adds=1)
         reason = decision["close"]
@@ -335,7 +336,7 @@ class GridEngine:
 
     def _start_real(self, symbol, config, grid, now, view, day) -> None:
         store, pilot = self.store, self.pilot
-        mode_ok = get_mode(store) == "demo_auto" and grid["enabled"]
+        mode_ok = bool(grid["enabled"])
         sess = G.session(now, grid)
         if not (mode_ok and sess["allow_new"]) or any(o["symbol"] == symbol and o.get("basket_id") for o in store.open_orders()):
             return  # another grid cycle is still open on this instrument (single orders are independent and do not matter here)

@@ -117,7 +117,7 @@ def set_mode(store: ResearchStore, mode: str, *, author: str, execution_availabl
     if mode == "demo_auto":  # activating the automatic orders is the deliberate act that lifts the stop on entries
         store.release_killed(author=author, reason="demo_auto activated")
     elif previous == "demo_auto":  # leaving it stops new entries at once; open positions keep their broker-side stops
-        store.set_killed()
+        store.set_killed("mode_change")  # (the grid has its own switch and is not stopped by this)
     return {"mode": mode, "previous": previous}
 
 
@@ -129,7 +129,9 @@ def get_config(store: ResearchStore) -> dict:
     config.pop("basket", None)  # the basket mode was removed: an old saved setting is simply dropped
     config["exit_study"] = {**DEFAULT_CONFIG["exit_study"], **(config.get("exit_study") or {})}
     config["exit_management"] = {**DEFAULT_CONFIG["exit_management"], **(config.get("exit_management") or {})}
-    config["grid"] = {**DEFAULT_GRID, **(config.get("grid") or {})}
+    saved_grid = config.get("grid") or {}
+    config["grid"] = {**DEFAULT_GRID, **saved_grid,  # the pre-filled instruments stay unless a saved row replaces them
+                      "per_symbol": {**DEFAULT_GRID["per_symbol"], **(saved_grid.get("per_symbol") or {})}}
     return config
 
 
@@ -1032,7 +1034,8 @@ def status(store: ResearchStore, now: datetime | None = None) -> dict:
             "demo_auto_reason": ("Les ordres partent sur le compte DÉMO, un à la fois par instrument, avec stop et objectif "
                                  "chez le courtier." if store.state_get("autopilot_exec_ready") == "true"
                                  else "Pont d'exécution MetaTrader indisponible dans ce processus."),
-            "orders": store.order_summary(), "kill_switch": store.killed(),
+            "orders": store.order_summary(), "kill_switch": store.killed(), "kill_reason": store.state_get("kill_reason") or None,
+            "kill_blocks_grid": store.killed(for_grid=True),
             "keep_awake": store.state_get("autopilot_keep_awake") == "true"}
 
 
@@ -1086,7 +1089,7 @@ class AutopilotRunner:
         store = self.autopilot.store
         now = self.autopilot.clock()
         # Windows must not fall asleep while the agents work or a position still needs following
-        needed = get_mode(store) != "off" or bool(store.open_orders())
+        needed = get_mode(store) != "off" or bool(store.open_orders()) or bool(get_config(store)["grid"]["enabled"])
         holding = self.keep_awake.set(needed)
         if (store.state_get("autopilot_keep_awake") == "true") != holding:
             store.state_set("autopilot_keep_awake", "true" if holding else "false")

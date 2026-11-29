@@ -420,14 +420,15 @@ class RealGridTests(unittest.TestCase):
         self.assertEqual(self.broker.closed[-1][1], "grid perte du jour")
 
     def test_nothing_new_starts_when_off_killed_outside_the_window_and_a_single_order_does_not_hold_it_back(self):
-        autopilot.set_mode(self.store, "observe", author="t")
-        self.tick()
-        self.assertIsNone(self.state())
-        autopilot.set_mode(self.store, "demo_auto", author="t", execution_available=True)
-        self.store.set_killed()
+        self.store.set_killed()                                              # an emergency stop stops the grid too
         self.tick()
         self.assertIsNone(self.state())
         self.store.release_killed(author="t", reason="test")
+        self.engine._put("grid:real:XAUUSD", None)
+        autopilot.set_config(self.store, {"grid": {"enabled": False}}, author="t")   # the grid's own switch is off
+        self.tick()
+        self.assertIsNone(self.state())
+        autopilot.set_config(self.store, {"grid": {"enabled": True}}, author="t")
         self.clock["now"] = at(2, 9, 0)                                      # 10:00 Paris
         self.tick()
         self.assertIsNone(self.state())
@@ -436,6 +437,26 @@ class RealGridTests(unittest.TestCase):
                                 opened_at=at(2, 2, 0), volume=0.1, position_ticket=9, entry=4000.0, stop_loss=3990.0, take_profit=4020.0)
         self.tick()
         self.assertIsNotNone(self.state())                                   # an open single order does not hold the grid back
+
+    def test_the_grid_has_its_own_switch_and_works_whatever_the_state_of_the_automatic_orders(self):
+        for mode in ("observe", "off"):
+            autopilot.set_mode(self.store, mode, author="t")                      # the other methods' automatic orders are off ...
+            self.assertTrue(self.store.killed())                                  # ... and stopped, for them
+            self.assertEqual(self.store.state_get("kill_reason"), "mode_change")
+            self.assertFalse(self.store.killed(for_grid=True))                    # but this is not an emergency for the grid
+            self.engine._put("grid:real:XAUUSD", None)
+            self.tick(seconds=130)                                                # (a minute and more since the last analysis)
+            self.assertEqual(self.state()["sent"], 1, mode)                       # the grid opens its first position all the same
+            self.broker.positions = []
+            self.store.close_order(self.store.open_orders()[0]["decision_id"], state="closed", profit=0.0, reason="x", now=at(2, 3, 0))
+        self.engine._put("grid:real:XAUUSD", None)
+        self.store.set_killed()                                                   # a real emergency stops the grid as well
+        self.assertEqual(self.store.state_get("kill_reason"), "emergency")
+        self.assertTrue(self.store.killed(for_grid=True))
+        self.tick(seconds=120)
+        self.assertIsNone(self.state())
+        self.store.release_killed(author="t", reason="test")
+        self.assertEqual(self.store.state_get("kill_reason"), "")
 
     def test_the_end_of_the_window_stops_additions_and_the_hard_close_ends_the_cycle(self):
         self.tick()
@@ -641,7 +662,13 @@ class SwitchTests(unittest.TestCase):
             code, payload = self.call(cls, "POST", "/autopilot/grid", b'{"action":"stop"}', key="secret-key")   # stopping needs no phrase
             self.assertEqual((code, payload["status"]["grid"]["enabled"]), (200, False))
             self.assertFalse(service.store.state_get("grid:close_request"))
+            service.store.set_killed()                                                                    # an emergency stop is active
+            self.assertTrue(service.store.killed(for_grid=True))
+            self.call(cls, "POST", "/autopilot/grid", start, key="secret-key")                           # starting is the deliberate act that lifts it
+            self.assertFalse(service.store.killed())
+            service.store.set_killed("mode_change")
             self.call(cls, "POST", "/autopilot/grid", start, key="secret-key")
+            self.assertTrue(service.store.killed())                                                       # that one is not the grid's business: left alone
             self.call(cls, "POST", "/autopilot/grid", b'{"action":"stop_close"}', key="secret-key")
             self.assertFalse(autopilot.get_config(service.store)["grid"]["enabled"])
             self.assertTrue(service.store.state_get("grid:close_request"))                                 # the cycle will be closed
@@ -694,6 +721,69 @@ class SeqMT5(ex.AutoMT5):
         return result
 
 
+class DefaultsAndKeepAwakeTests(unittest.TestCase):
+    SYNTH = ("Boom 500 Index", "Crash 500 Index", "Volatility 10 Index", "Drift Switch Index 10", "Drift Switch Index 20", "Drift Switch Index 30")
+
+    def test_the_synthetic_indices_are_pre_filled_and_the_operator_can_change_them(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store, _, _ = base.build(temp, {"XAUUSD": base.rising("XAUUSD")})
+            per = autopilot.get_config(store)["grid"]["per_symbol"]
+            self.assertEqual(set(per), set(self.SYNTH))                              # gold keeps the capital table: no row
+            self.assertEqual({k: per[k]["fixed_lot"] for k in per}, {"Boom 500 Index": 12.0, "Crash 500 Index": 25.0,
+                             "Volatility 10 Index": 25.0, "Drift Switch Index 10": 40.0, "Drift Switch Index 20": 40.0, "Drift Switch Index 30": 20.0})
+            self.assertTrue(all(r["all_days"] and r["window_start"] == "00:00" and r["window_end"] == "23:59" for r in per.values()))
+            # an old saved empty table still gets the pre-filled rows; a saved row replaces the pre-filled one
+            autopilot.set_config(store, {"grid": {"per_symbol": {}}}, author="t")
+            self.assertEqual(set(autopilot.get_config(store)["grid"]["per_symbol"]), set(self.SYNTH))
+            autopilot.set_config(store, {"grid": {"per_symbol": {"Boom 500 Index": {"fixed_lot": 3.0, "all_days": True}}}}, author="t")
+            grid = autopilot.get_config(store)["grid"]
+            self.assertEqual(grid["per_symbol"]["Boom 500 Index"]["fixed_lot"], 3.0)
+            self.assertEqual(grid["per_symbol"]["Crash 500 Index"]["fixed_lot"], 25.0)
+            effective = G.for_symbol(grid, "Crash 500 Index")
+            self.assertEqual((effective["fixed_lot"], effective["days"], effective["window_end"]), (25.0, list(range(7)), "23:59"))
+            self.assertTrue(G.session(datetime(2026, 12, 6, 14, 0, tzinfo=UTC), effective)["allow_new"])   # a Sunday afternoon
+
+    def test_a_synthetic_index_runs_a_simulated_cycle_on_a_sunday_with_nothing_to_set(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        symbol = "Crash 500 Index"
+        sunday = datetime(2026, 12, 6, 14, 0, tzinfo=UTC)
+        slow = base.rising(symbol, end=sunday, n=120)
+        clock = {"now": sunday}
+        store, pilot, _ = base.build(folder.name, {symbol: slow}, base.FakeProvider(), calendar=lambda: Calm(), clock=lambda: clock["now"])
+        autopilot.set_config(store, {"model_variants": ["forced"], "grid": {"symbols": [symbol], "sim_steps": [], "sim_coin": False}}, author="t")
+        pilot.executor = FakeBroker(store)                                            # the broker tells the value of a point
+        engine = pilot.grid_engine()
+        m1 = []
+        pilot.fetch = lambda s, timeframe, count: ((m1 if timeframe == "M1" else slow)[-count:], {})
+        for n in (1, 2):
+            m1[:] = m1_bars(symbol, sunday, [100.0] * n)
+            clock["now"] = m1[-1].closed_at + timedelta(seconds=10)
+            engine._last_sim.clear()
+            engine.tick()
+        state = json.loads(store.state_get(f"grid:sim:{symbol}:x1.5"))
+        self.assertIsNotNone(state["cycle"])                                          # started on a Sunday, with the pre-filled window
+        self.assertEqual(state["cycle"]["lot"], 25.0)                                 # and the pre-filled lot
+
+    def test_the_computer_is_kept_awake_while_the_real_grid_is_on_even_with_the_automatic_orders_off(self):
+        from trading_pro.autopilot import AutopilotRunner
+
+        class KeepAwake:
+            holding = False
+
+            def set(self, wanted):
+                KeepAwake.holding = wanted
+                return wanted
+        with tempfile.TemporaryDirectory() as temp:
+            store, pilot, _ = base.build(temp, {"XAUUSD": base.rising("XAUUSD")})
+            runner = AutopilotRunner(pilot, keep_awake=KeepAwake())
+            runner.tick()
+            self.assertFalse(KeepAwake.holding)                                       # nothing on: the computer may sleep
+            autopilot.set_config(store, {"grid": {"enabled": True}}, author="t")
+            runner.tick()
+            self.assertTrue(KeepAwake.holding)                                        # the grid is on (mode off): it must not be put to sleep
+
+
 class CycleThroughTheRealChainTests(ex.Base):
     GROUP = "00000000-0000-0000-0000-0000000000aa"
 
@@ -730,6 +820,17 @@ class CycleThroughTheRealChainTests(ex.Base):
         self.assertEqual((again["state"], again["code"]), ("refused", "position_open"))   # still one single position per instrument
         self.assertEqual(self.grid_member(fake, 3)["state"], "open")                # and the grid is not held back by the single position
         self.assertEqual(len(fake.positions), 5)
+
+    def test_switching_the_automatic_orders_off_stops_the_single_orders_but_not_the_grid_in_the_real_chain(self):
+        fake = SeqMT5()
+        self.store.set_killed("mode_change")
+        self.assertEqual(self.grid_member(fake, 0)["state"], "open")                  # the grid still sends
+        single = self.executor(fake).send(self.store, decision_id="s-1", symbol="XAUUSD", side="BUY", arm="forced:director", plan=ex.PLAN,
+                                          limits=Limits(), risk=ex.RISK, ai_spend=0, offset_hours=0.0, now=utcnow(), halt=None, rationale="x")
+        self.assertEqual((single["state"], single["code"]), ("refused", "stopped"))   # a single order does not
+        self.store.set_killed()                                                       # a real emergency stops the grid as well
+        report = self.grid_member(fake, 1)
+        self.assertEqual((report["state"], report["code"]), ("refused", "stopped"))
 
     def test_a_second_grid_cycle_on_the_same_instrument_is_still_refused(self):
         fake = SeqMT5()

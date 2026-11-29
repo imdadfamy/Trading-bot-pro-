@@ -166,6 +166,8 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                         if not autopilot.get_config(service.store)["grid"]["symbols"]:
                             return self._json(409, {"error": "Choose at least one instrument for the grid in the settings first"})
                     autopilot.set_config(service.store, {"grid": {"enabled": action == "start"}}, author=author)
+                    if action == "start" and service.store.killed(for_grid=True):  # starting the grid is the deliberate act that lifts an emergency stop
+                        service.store.release_killed(author=author, reason="grid started")
                     if action == "stop_close":  # the cycle that is open is closed at market by the pilot's next pass
                         service.store.state_set("grid:close_request", json.dumps({"author": author}))
                     service.store.journal.log("autopilot.grid_switched", "global", {"action": action, "author": author})

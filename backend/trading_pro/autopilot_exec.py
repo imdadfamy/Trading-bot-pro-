@@ -259,7 +259,7 @@ class Executor:
 
     def _send(self, store, *, decision_id, symbol, side, arm, plan, limits, risk, ai_spend, offset_hours, now, halt,
               rationale, basket=None) -> dict:
-        if store.killed():
+        if store.killed(for_grid=bool(basket)):  # the grid has its own switch: switching the automatic orders off does not stop it
             raise Refused("stopped", "The stop on new entries is active")
         if store.journal.intent(decision_id) is not None:  # idempotence: one decision, one attempt, ever
             raise Refused("duplicate", "This decision already has an order intent: never resent")

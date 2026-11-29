@@ -34,7 +34,11 @@ DEFAULT_GRID = {
     "value_per_unit": {"XAUUSD": 100.0},  # money per price unit per lot, used by the simulation (the broker's own value is used live)
     # Per instrument (anything left out follows the settings above): fixed_lot, step_atr, positions, window_start, window_end, hard_close,
     # all_days (true = every day, for a market that never closes such as the synthetic indices).
-    "per_symbol": {},
+    # Pre-filled for the synthetic indices (a lot is worth about 1 $ per price unit there, so the gold table means nothing): a lot below
+    # (global stop in $) / (20 x step) lets a cycle of five positions breathe, and these markets never close. Change them freely.
+    "per_symbol": {name: {"fixed_lot": lot, "window_start": "00:00", "window_end": "23:59", "hard_close": "23:59", "all_days": True}
+                   for name, lot in (("Boom 500 Index", 12.0), ("Crash 500 Index", 25.0), ("Volatility 10 Index", 25.0),
+                                     ("Drift Switch Index 10", 40.0), ("Drift Switch Index 20", 40.0), ("Drift Switch Index 30", 20.0))},
 }
 SYMBOL_KEYS = ("fixed_lot", "step_atr", "positions", "window_start", "window_end", "hard_close", "all_days")
 NUMBER_LIMITS = {

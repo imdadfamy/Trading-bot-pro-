@@ -202,10 +202,13 @@ class ResearchStore:
         rows = self.recent("snapshots", 1)
         return json.loads(rows[0]["payload"]) if rows else None
 
-    def set_killed(self):
+    def set_killed(self, reason: str = "emergency"):
+        """Stop new entries. ``reason`` "mode_change" (the automatic orders were switched off) does not stop the grid, which has its
+        own switch; every other reason (emergency stop, uncertain order, unprotected position, close all) stops everything."""
         with self.journal.connect() as db:
             db.execute("UPDATE operational_state SET value='true' WHERE name='kill_switch'")
-        self.journal.log("risk.kill_switch", "global", {"enabled": True})
+        self.state_set("kill_reason", reason)
+        self.journal.log("risk.kill_switch", "global", {"enabled": True, "reason": reason})
 
     def release_killed(self, *, author: str, reason: str):
         """Lift the stop on new entries. Used by the supervised demo order command, which re-arms it afterwards."""
@@ -213,11 +216,15 @@ class ResearchStore:
             raise ValueError("Author and reason are required")
         with self.journal.connect() as db:
             db.execute("UPDATE operational_state SET value='false' WHERE name='kill_switch'")
+        self.state_set("kill_reason", "")
         self.journal.log("risk.kill_switch_released", "global", {"author": author, "reason": reason})
 
-    def killed(self) -> bool:
+    def killed(self, *, for_grid: bool = False) -> bool:
         with self.journal.connect() as db:
-            return db.execute("SELECT value FROM operational_state WHERE name='kill_switch'").fetchone()[0] == "true"
+            stopped = db.execute("SELECT value FROM operational_state WHERE name='kill_switch'").fetchone()[0] == "true"
+        if stopped and for_grid and self.state_get("kill_reason") == "mode_change":
+            return False  # leaving the automatic orders is not an emergency for the grid, which has its own switch
+        return stopped
 
     def state_get(self, name: str, default: str | None = None) -> str | None:
         with self.journal.connect() as db:
