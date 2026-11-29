@@ -302,6 +302,7 @@ class FakeBroker:
         self.vpu = 100.0
         self.sent, self.moves, self.closed, self.refuse = [], [], [], False
         self.refuse_after = None
+        self.quote_moved = 0  # the next N sends are refused because "the quote moved"
 
     def grid_view(self, symbol, offset_hours=0.0):
         rows = []
@@ -313,6 +314,9 @@ class FakeBroker:
 
     def send(self, store, **kw):
         self.sent.append(kw)
+        if self.quote_moved > 0:
+            self.quote_moved -= 1
+            return {"state": "refused", "code": "broker", "message": "Order not sent: RuntimeError: Broker quote moved; risk must be recalculated"}
         if self.refuse or (self.refuse_after is not None and len(self.positions) >= self.refuse_after):
             return {"state": "refused", "code": "risk", "message": "x"}
         buy = kw["side"] == "BUY"
@@ -528,6 +532,39 @@ class RealGridTests(unittest.TestCase):
         self.assertEqual(self.broker.closed[-1][1], "grid objectif du cycle")
         self.assertIsNone(self.state())
         self.assertEqual(self.store.grid_cycles(kind="real")[0]["positions"], 3)
+
+    def test_a_quote_that_moved_is_retried_so_the_cycle_gets_all_its_positions(self):
+        autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")
+        self.broker.quote_moved = 3                                               # a fast index: the quote moves before three of the sends
+        self.tick()
+        self.assertEqual(self.state()["sent"], 3)                                 # no smaller cycle: each refused position was asked again
+        ids = [kw["decision_id"] for kw in self.broker.sent]
+        self.assertEqual(len(self.broker.sent), 6)                                # three refusals, three positions
+        self.assertEqual(len(set(ids)), len(ids))                                 # every attempt is a decision of its own
+        self.assertEqual(len(self.store.open_orders()), 3)
+
+    def test_a_quote_that_keeps_moving_gives_up_after_a_few_tries_and_the_cycle_is_completed_later(self):
+        autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")
+        self.broker.quote_moved = 12
+        self.tick()
+        self.assertIsNone(self.state())                                           # not one position opened: no cycle, a minute of backoff
+        self.assertEqual(len(self.broker.sent), 5)                                # the first try and four more, then it stops
+        self.broker.quote_moved = 0
+        self.tick(seconds=130)
+        self.assertEqual(self.state()["sent"], 3)
+
+    def test_a_smaller_cycle_is_completed_at_the_market_in_the_all_together_mode(self):
+        autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")
+        self.broker.refuse_after = 1                                              # the broker takes one position, then refuses
+        self.tick()
+        self.assertEqual(self.state()["sent"], 1)
+        self.broker.refuse_after = None
+        self.tick(seconds=40)                                                     # a pass later (after the short wait): one more, at the market
+        self.assertEqual(self.state()["sent"], 2)
+        self.tick(seconds=15)
+        self.assertEqual(self.state()["sent"], 3)                                 # the cycle asked for is whole
+        self.tick(seconds=15)
+        self.assertEqual(self.state()["sent"], 3)                                 # and nothing more
 
     def test_in_the_all_together_mode_a_refusal_leaves_a_smaller_cycle_that_goes_on(self):
         autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")

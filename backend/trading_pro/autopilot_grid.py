@@ -22,6 +22,7 @@ from .prompts import build_inputs
 
 ASSUMED_EQUITY = 10000.0  # the simulation's capital when the account has never been read
 MEMBER_MAX_AGE_SECONDS = 36 * 3600
+QUOTE_RETRIES = 4  # a synthetic index ticks every second: "the quote moved" before sending is retried with a fresh quote
 
 
 def grid_config(config: dict) -> dict:
@@ -336,6 +337,8 @@ class GridEngine:
             self._close_real(symbol, state, live, reason, floating_now)
             if not any(o.get("basket_id") == state["id"] for o in store.open_orders()):  # booked at once: the cycle is over
                 self._finish_real(symbol, grid, state, day, now)
+        elif allow_new and grid["open_mode"] == "all" and len(live) < grid["positions"] and state["sent"] == len(live):
+            self._add_real(symbol, config, grid, now, state, view, live, halt)  # complete the cycle asked for, without waiting for a step
         elif decision["adds"] and allow_new:
             self._add_real(symbol, config, grid, now, state, view, live, halt)
 
@@ -397,22 +400,32 @@ class GridEngine:
         """Open the next position of the cycle with the cycle's own limits, then tighten every position's emergency stop."""
         pilot, store = self.pilot, self.store
         side = state["side"]
-        price = view["ask"] if side == "BUY" else view["bid"]
-        entries = [(p["price_open"], p["volume"]) for p in live] + [(price, state["lot"])]
-        stop_money = grid["stop_global_pct"] * state["equity0"]
-        distance = G.safe_distance(price, abs(price - G.emergency_stop(side, entries, view["vpu"], stop_money)))
-        plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1,
-                "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
         limits = pilot.limits_provider()
         # the grid's own risk cap, counted apart from the single orders' cap (see grid.open_risk_cap)
         limits = replace(limits, max_daily_loss=grid["max_day_loss_pct"], max_open_risk=G.open_risk_cap(grid))
-        member = str(uuid.uuid5(uuid.UUID(state["id"]), f"grid-{state['sent']}"))
         basket = {"id": state["id"], "n": grid["positions"], "tickets": [p["ticket"] for p in live], "member_lot": state["lot"]}
-        with pilot._lock:
-            report = pilot.executor.send(store, decision_id=member, symbol=symbol, side=side, arm="grid:director", plan=plan,
-                                         limits=limits, risk=pilot.risk_provider(), ai_spend=store.costs()["total_usd"],
-                                         offset_hours=pilot.offset_hours, now=now, halt=halt, rationale=f"grid cycle, position {state['sent'] + 1}",
-                                         basket=basket)
+        report = {}
+        for attempt in range(QUOTE_RETRIES + 1):
+            if attempt:  # the quote moved before the order left: look at the market again and ask again, with a new decision of its own
+                try:
+                    with pilot._lock:
+                        view = pilot.executor.grid_view(symbol, pilot.offset_hours)
+                except Exception:  # noqa: BLE001
+                    break
+            price = view["ask"] if side == "BUY" else view["bid"]
+            entries = [(p["price_open"], p["volume"]) for p in live] + [(price, state["lot"])]
+            stop_money = grid["stop_global_pct"] * state["equity0"]
+            distance = G.safe_distance(price, abs(price - G.emergency_stop(side, entries, view["vpu"], stop_money)))
+            plan = {"stop_distance": distance, "reward_multiple": G.far_reward(price, distance), "horizon_bars": 1,
+                    "max_age_seconds": MEMBER_MAX_AGE_SECONDS}
+            member = str(uuid.uuid5(uuid.UUID(state["id"]), f"grid-{state['sent']}" + (f"-retry{attempt}" if attempt else "")))
+            with pilot._lock:
+                report = pilot.executor.send(store, decision_id=member, symbol=symbol, side=side, arm="grid:director", plan=plan,
+                                             limits=limits, risk=pilot.risk_provider(), ai_spend=store.costs()["total_usd"],
+                                             offset_hours=pilot.offset_hours, now=now, halt=halt,
+                                             rationale=f"grid cycle, position {state['sent'] + 1}", basket=basket)
+            if report.get("state") == "open" or "quote moved" not in str(report.get("message", "")):
+                break
         if report.get("state") != "open":
             state["retry_at"] = (now + timedelta(seconds=30)).isoformat()
             self._put(f"grid:real:{symbol}", state)
