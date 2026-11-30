@@ -392,6 +392,13 @@ class GridEngine:
         sess = G.session(now, grid)
         if not (mode_ok and sess["allow_new"]) or any(o["symbol"] == symbol and o.get("basket_id") for o in store.open_orders()):
             return  # another grid cycle is still open on this instrument (single orders are independent and do not matter here)
+        if not G.real_lot_ready(grid):
+            # No fixed lot for this instrument: the real grid does not open a cycle here (the simulations go on). Said once an hour.
+            said = self._get(f"grid:lot_required:{symbol}")
+            if not said or now - _parse(said) >= timedelta(hours=1):
+                self._put(f"grid:lot_required:{symbol}", now.isoformat())
+                self._log("autopilot.grid_lot_required", symbol, {"symbol": symbol, "hint": "set a fixed lot for this instrument (or grid.real_lot_from_capital)"})
+            return
         backoff = self._get(f"grid:backoff:{symbol}")
         if backoff and now.isoformat() < backoff:
             return
@@ -579,7 +586,9 @@ class GridEngine:
 def grid_status(store, config: dict) -> dict:
     """What the interface shows about the grid: settings that matter, the real cycle, today's record, the simulated grids."""
     grid = grid_config(config)
-    out = {"enabled": grid["enabled"], "simulate": grid["simulate"], "symbols": grid["symbols"], "real": {}, "day": {}, "sim": {}}
+    out = {"enabled": grid["enabled"], "simulate": grid["simulate"], "symbols": grid["symbols"], "real": {}, "day": {}, "sim": {},
+           # instruments of the grid that open no REAL cycle because they have no fixed lot (their simulations still run)
+           "needs_lot": [name for name in grid["symbols"] if not G.real_lot_ready(G.for_symbol(grid, name))]}
     for symbol in grid["symbols"]:
         raw = store.state_get(f"grid:real:{symbol}")
         if raw:

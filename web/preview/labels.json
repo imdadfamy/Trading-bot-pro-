@@ -98,6 +98,8 @@
     "autopilot.grid_cycle_closed": "Cycle de grille terminé",
     "autopilot.grid_day_done": "Grille arrêtée pour la journée",
     "autopilot.grid_sim_gap": "Grille simulée interrompue : des bougies ont été manquées",
+    "autopilot.grid_lot_required": "Aucun cycle réel de grille sur cet instrument : il n'a pas de lot fixe (la simulation continue)",
+    "autopilot.config_migrated": "Réglage remplacé une seule fois par sa nouvelle valeur par défaut (perte maximale du jour de la grille : 50 % devient 5 %)",
     "autopilot.grid_target": "Objectif commun du cycle de grille posé chez le courtier (il ferme le cycle au gain à la vitesse du marché)",
     "autopilot.target_set_failed": "Le courtier n'a pas accepté l'objectif d'une position de la grille : l'ancien objectif reste, la fermeture au marché du pilote prend le relais",
     "autopilot.stop_moved": "Stop d'un ordre réel resserré (point d'entrée ou stop suiveur)",

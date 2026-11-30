@@ -23,7 +23,10 @@ DEFAULT_GRID = {
     "close_min_positions": 5,    # the cycle closes at gain only once this many positions are open (1 = as soon as it is in gain)
     "min_gain_pct": 0.001, "min_gain_usd": None,   # minimum total gain to close a cycle (the larger of the two when both are set)
     "day_target_pct": 0.005, "day_target_usd": None,  # target of the day: the grid stops for the day at the first reached
-    "max_day_loss_pct": 0.50,    # loss of the day (share of the capital at the start of the day) that stops the grid
+    "max_day_loss_pct": 0.05,    # loss of the day (share of the capital at the start of the day, floating included) that closes the cycle and stops the
+                                 # grid for the day. It was 50 %: two global stops of 30 % reached it only after the account had lost half (29 Nov night, gold)
+    "real_lot_from_capital": False,  # REAL cycles need a fixed lot (general or per instrument). True brings the capital table back for them: the lot then
+                                     # grows with the capital, and the loss of a cycle with it. The simulations always use the table.
     "max_open_risk_pct": None,   # cap on the risk of ALL the grids together (share of the capital); None = automatic: every grid at its global stop,
                                  # with the extra margin the risk engine adds on the dangerous side of Boom and Crash, plus 1 %
     "stop_global_pct": 0.15,     # loss of one cycle (share of the capital) that closes everything; also the broker-side emergency stop
@@ -46,6 +49,7 @@ DEFAULT_GRID = {
                    for name, lot in (("Volatility 10 Index", 1.0), ("Boom 500 Index", 0.5), ("Crash 500 Index", 0.5),
                                      ("Drift Switch Index 10", 0.25), ("Drift Switch Index 20", 0.25), ("Drift Switch Index 30", 0.25))},
 }
+LEGACY_DAY_LOSS = 0.50  # the former default of max_day_loss_pct: a saved 50 % that was never edited moves to the new default, once
 # The first pre-filled lots, replaced by the ones above: a saved row that is still exactly one of these was never edited by the operator.
 LEGACY_LOTS = {"Boom 500 Index": 12.0, "Crash 500 Index": 25.0, "Volatility 10 Index": 25.0,
                "Drift Switch Index 10": 40.0, "Drift Switch Index 20": 40.0, "Drift Switch Index 30": 20.0}
@@ -87,7 +91,7 @@ def grid_error(item) -> str | None:
     """Why this grid setting is refused, or None when it is valid."""
     if not isinstance(item, dict) or set(item) - set(DEFAULT_GRID):
         return "grid must be a dictionary of known settings"
-    for key in ("enabled", "simulate", "sim_coin"):
+    for key in ("enabled", "simulate", "sim_coin", "real_lot_from_capital"):
         if key in item and not isinstance(item[key], bool):
             return f"grid.{key} must be true or false"
     if item.get("open_mode", "all") not in ("all", "progressive"):
@@ -131,6 +135,12 @@ def grid_error(item) -> str | None:
     if not isinstance(values, dict) or len(values) > 12 or any(not isinstance(k, str) or not _is_number(v) or not 0 < v <= 1_000_000 for k, v in values.items()):
         return "grid.value_per_unit must map instrument names to a positive value"
     return None
+
+
+def real_lot_ready(grid: dict) -> bool:
+    """Whether the REAL grid may open a cycle with these (already per-instrument) settings: it needs a fixed lot, unless the operator
+    chose the capital table for real cycles."""
+    return bool(grid.get("fixed_lot")) or bool(grid.get("real_lot_from_capital"))
 
 
 def for_symbol(grid: dict, symbol: str) -> dict:

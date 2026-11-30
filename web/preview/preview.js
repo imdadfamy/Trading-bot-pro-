@@ -342,6 +342,7 @@ function gridCard(pilot) {
   append(panel, strip);
   const lines = [];
   Object.entries(g.real || {}).forEach(([symbol, c]) => lines.push(`${symbol} : cycle ouvert, ${c.side === "BUY" ? "achats" : "ventes"}, ${c.sent} position${c.sent > 1 ? "s" : ""} ouverte${c.sent > 1 ? "s" : ""}${c.max_positions ? ` sur ${c.max_positions}` : ""}, pas ${num(c.step)}, lot ${num(c.lot)} par position${c.next_level ? ` · la suivante s'ouvre si le prix atteint ${num(c.next_level)}` : ""}${c.closing ? ` · fermeture en cours (${c.closing})` : ""}`));
+  (g.needs_lot || []).forEach(symbol => lines.push(`${symbol} : aucun cycle réel tant qu'il n'a pas de « Lot fixe par position » (la simulation continue)`));
   Object.entries(g.day || {}).forEach(([symbol, d]) => lines.push(`${symbol}, ${d.date} : ${signed(d.realised)} $ sur ${d.cycles} cycle${d.cycles > 1 ? "s" : ""}${d.done ? ` · arrêtée pour la journée (${d.done})` : ""}`));
   append(panel, info(on && pilot.kill_blocks_grid ? "ARRÊT D'URGENCE ACTIF : la grille ne démarre aucun cycle tant qu'il n'est pas levé. Clique sur « Arrêter la grille » puis sur « Démarrer la grille réelle » : démarrer lève l'arrêt d'urgence."
     : lines.length ? lines.join("  ·  ") : on ? "Aucun cycle ouvert pour le moment : le prochain démarre dans la fenêtre horaire, après l'analyse du directeur." : "La grille réelle n'enverra aucun ordre tant que tu ne l'as pas démarrée. Elle a son propre bouton : elle ne dépend pas des ordres automatiques des autres méthodes. La grille simulée, elle, tourne sans ordre et alimente la page Agents IA."));
@@ -802,11 +803,11 @@ function settingsPage() {
       ["min_gain_pct","Gain minimal pour fermer un cycle (% du capital, vide = aucun)","pct"],["min_gain_usd","… ou en dollars (le plus grand des deux compte)","number"],
       ["day_target_pct","Objectif du jour (% du capital, vide = aucun)","pct"],["day_target_usd","… ou en dollars (le premier atteint arrête la grille pour la journée)","number"],
       ["max_open_risk_pct","Plafond de risque de toutes les grilles ensemble (% du capital, vide = automatique : chaque instrument à son stop global)","pct"],
-      ["max_day_loss_pct","Perte maximale du jour (% du capital)","pct"],["stop_global_pct","Stop global d'un cycle (% du capital) : tout est fermé, et c'est aussi le stop d'urgence chez le courtier","pct"],
+      ["max_day_loss_pct","Perte maximale du jour (% du capital, y compris la perte en cours) : ferme le cycle et arrête la grille pour la journée","pct"],["stop_global_pct","Stop global d'un cycle (% du capital) : tout est fermé, et c'est aussi le stop d'urgence chez le courtier","pct"],
       ["window_start","Début de fenêtre (heure de Paris, ex. 01:00)","text"],["window_end","Fin de fenêtre : plus de nouvelle position ni de nouveau cycle (ex. 09:00)","text"],["hard_close","Fermeture forcée d'un cycle encore ouvert (ex. 13:00)","text"],
       ["announcement_minutes","Minutes avant une annonce américaine pour tout fermer","number"],
       ["lot_base","Lot de base par position","number"],["lot_base_capital","Capital correspondant au lot de base","number"],["lot_per_capital","Lot ajouté par tranche de capital","number"],["lot_capital_step","Taille d'une tranche de capital","number"],
-      ["lot_max","Lot maximal par position","number"],["lot_multiplier","Multiplicateur de lot (1 = la table du plan, 2 = deux fois plus de risque)","number"],["fixed_lot","Lot fixe par position (vide = selon le capital)","number"],
+      ["lot_max","Lot maximal par position","number"],["lot_multiplier","Multiplicateur de lot (1 = la table du plan, 2 = deux fois plus de risque)","number"],["fixed_lot","Lot fixe par position : obligatoire pour une grille réelle (vide = aucun cycle réel sur cet instrument, la simulation continue)","number"],
       ["analysis_min_gap_minutes","Minutes minimum entre deux analyses du directeur","number"],["max_analyses_per_hour","Analyses au plus par heure (limite le coût de l'IA)","number"],["direction_max_age_minutes","Âge maximal d'une direction avant d'en redemander une (minutes)","number"],
       ["sim_steps","Pas simulés en plus du pas principal (× ATR, séparés par des virgules)","text"]];
     const gridFields={};const gridForm=node("div","form-group");

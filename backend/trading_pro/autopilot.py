@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from .autopilot_features import atr, features, has_family_word, is_synthetic, planned_trade, skill_pack, spike_stats
 from .exit_rules import clean_rules, gain_r, rules_for, rules_ok, tightened_stop
-from .grid import DEFAULT_GRID, grid_error, merged_per_symbol
+from .grid import DEFAULT_GRID, LEGACY_DAY_LOSS, for_symbol, grid_error, merged_per_symbol, real_lot_ready
 from .range_scalp import DEFAULT_RANGE, range_config, range_error
 from .agents import graph_agent
 from .backtest import BacktestConfig, sma_signal
@@ -134,6 +134,14 @@ def get_config(store: ResearchStore) -> dict:
     config["exit_study"] = {**DEFAULT_CONFIG["exit_study"], **(config.get("exit_study") or {})}
     config["exit_management"] = {**DEFAULT_CONFIG["exit_management"], **(config.get("exit_management") or {})}
     saved_grid = config.get("grid") or {}
+    if saved_grid.get("max_day_loss_pct") == LEGACY_DAY_LOSS and store.state_get("migration:grid_day_loss_5") is None:
+        # the old default (50 %) that was never edited moves to the new one (5 %), once: a value chosen later stays whatever it is
+        saved_grid = {**saved_grid, "max_day_loss_pct": DEFAULT_GRID["max_day_loss_pct"]}
+        stored = json.loads(raw) if raw else {}
+        stored["grid"] = {**(stored.get("grid") or {}), "max_day_loss_pct": DEFAULT_GRID["max_day_loss_pct"]}
+        store.state_set("autopilot_config", json.dumps(stored))
+        store.state_set("migration:grid_day_loss_5", "done")
+        store.journal.log("autopilot.config_migrated", "grid", {"max_day_loss_pct": {"from": LEGACY_DAY_LOSS, "to": DEFAULT_GRID["max_day_loss_pct"]}})
     config["grid"] = {**DEFAULT_GRID, **saved_grid,  # the pre-filled instruments stay unless a saved row replaces them
                       "per_symbol": merged_per_symbol(saved_grid.get("per_symbol"))}
     config["range"] = range_config(config.get("range"))
@@ -682,8 +690,9 @@ class Autopilot:
     def _execute_arms(self, symbol, cycle_id, plan, step, config, summary, now) -> None:
         """Send the decision of the first execution arm that opened a BUY/SELL this cycle. One order per symbol."""
         grid = config.get("grid") or {}
-        if grid.get("enabled") and symbol in grid.get("symbols", []) and grid.get("single_orders") == "pause":
-            summary["orders"] = {"all": "grid"}  # the operator chose that the real grid works this instrument alone
+        if (grid.get("enabled") and symbol in grid.get("symbols", []) and grid.get("single_orders") == "pause"
+                and real_lot_ready(for_symbol({**DEFAULT_GRID, **grid, "per_symbol": merged_per_symbol(grid.get("per_symbol"))}, symbol))):
+            summary["orders"] = {"all": "grid"}  # the operator chose that the real grid works this instrument alone (it has a lot to work with)
             return
         traded = config.get("traded_symbols")
         if traded is not None and symbol not in traded:

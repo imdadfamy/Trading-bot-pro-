@@ -167,12 +167,42 @@ class PureTests(unittest.TestCase):
         day["realised"] = 50.0
         self.assertEqual(G.day_finished(day, GRID), "objectif du jour")
         day["realised"] = -4000.0
-        self.assertIsNone(G.day_finished(day, GRID))                          # 50 % loss allowed: -40 % is fine
-        self.assertEqual(G.day_finished(day, GRID, floating_now=-1000.0), "perte du jour")
+        self.assertEqual(GRID["max_day_loss_pct"], 0.05)                      # the default: the grid stops for the day at -5 %
+        self.assertEqual(G.day_finished(day, GRID), "perte du jour")
+        wide = {**GRID, "max_day_loss_pct": 0.5}                              # the operator can still allow more
+        self.assertIsNone(G.day_finished(day, wide))                          # 50 % loss allowed: -40 % is fine
+        self.assertEqual(G.day_finished(day, wide, floating_now=-1000.0), "perte du jour")
+        self.assertEqual(G.day_finished({**day, "realised": -400.0}, GRID), None)            # -4 % is inside the 5 %
+        self.assertEqual(G.day_finished({**day, "realised": -400.0}, GRID, floating_now=-150.0), "perte du jour")   # floating counts
         self.assertIsNone(G.day_finished({**day, "realised": 1e6}, {**GRID, "day_target_pct": None, "day_target_usd": None}))
 
 
 class SettingsTests(unittest.TestCase):
+    def test_a_saved_day_loss_of_50_percent_that_was_never_edited_moves_to_5_percent_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store, _, _ = base.build(temp, {"XAUUSD": base.rising("XAUUSD")})
+            store.state_set("autopilot_config", json.dumps({"grid": {"max_day_loss_pct": 0.5, "positions": 6}}))   # what the old pages saved
+            config = autopilot.get_config(store)
+            self.assertEqual((config["grid"]["max_day_loss_pct"], config["grid"]["positions"]), (0.05, 6))
+            self.assertEqual(json.loads(store.state_get("autopilot_config"))["grid"]["max_day_loss_pct"], 0.05)   # saved, not only shown
+            self.assertIn("autopilot.config_migrated", [e["kind"] for e in store.journal.events(20)])
+            autopilot.set_config(store, {"grid": {"max_day_loss_pct": 0.5}}, author="t")          # a later, deliberate 50 % is respected
+            self.assertEqual(autopilot.get_config(store)["grid"]["max_day_loss_pct"], 0.5)
+            self.assertEqual(autopilot.get_config(store)["grid"]["max_day_loss_pct"], 0.5)
+            autopilot.set_config(store, {"grid": {"max_day_loss_pct": 0.2}}, author="t")
+            self.assertEqual(autopilot.get_config(store)["grid"]["max_day_loss_pct"], 0.2)         # any other value is left alone
+
+    def test_the_real_lot_from_the_capital_table_is_a_choice_and_a_fixed_lot_is_the_default(self):
+        self.assertFalse(GRID["real_lot_from_capital"])
+        self.assertFalse(G.real_lot_ready(G.for_symbol(GRID, "XAUUSD")))                  # no fixed lot: no real cycle
+        self.assertTrue(G.real_lot_ready(G.for_symbol({**GRID, "fixed_lot": 0.05}, "XAUUSD")))
+        own = {**GRID, "per_symbol": {"XAUUSD": {"fixed_lot": 0.03}}}
+        self.assertTrue(G.real_lot_ready(G.for_symbol(own, "XAUUSD")))
+        self.assertFalse(G.real_lot_ready(G.for_symbol(own, "Boom 500 Index")))            # a fixed lot is per instrument
+        self.assertTrue(G.real_lot_ready(G.for_symbol({**GRID, "real_lot_from_capital": True}, "XAUUSD")))
+        self.assertIsNone(G.grid_error({"real_lot_from_capital": True}))
+        self.assertIsNotNone(G.grid_error({"real_lot_from_capital": "yes"}))
+
     def test_the_settings_are_validated_and_kept_apart(self):
         self.assertIsNone(G.grid_error({}))
         self.assertIsNone(G.grid_error({"positions": 5, "close_min_positions": 3, "min_gain_pct": None, "day_target_usd": 1000}))
@@ -186,7 +216,7 @@ class SettingsTests(unittest.TestCase):
             config = autopilot.get_config(store)
             self.assertFalse(config["grid"]["enabled"])                       # real orders are off until the operator switches them on
             self.assertTrue(config["grid"]["simulate"])
-            self.assertEqual((config["grid"]["positions"], config["grid"]["max_day_loss_pct"]), (5, 0.5))
+            self.assertEqual((config["grid"]["positions"], config["grid"]["max_day_loss_pct"]), (5, 0.05))
             changed = autopilot.set_config(store, {"grid": {"positions": 4, "close_min_positions": 4}}, author="t")["grid"]
             self.assertEqual((changed["positions"], changed["step_atr"]), (4, 1.5))   # a patch keeps what it does not name
             with self.assertRaises(ValueError):
@@ -419,7 +449,7 @@ class RealGridTests(unittest.TestCase):
         self.assertEqual(len(self.broker.moves[-1]), 1)
         # the cycle's own limits replace the general ones for these orders only
         limits = self.broker.sent[0]["limits"]
-        self.assertEqual(limits.max_daily_loss, 0.5)
+        self.assertEqual(limits.max_daily_loss, 0.05)
         self.assertAlmostEqual(limits.max_open_risk, 0.235)                  # the grids' own cap (15 % x 1.5 + 1 %), not the single orders' 3.5 %
         self.assertEqual(Limits().max_daily_loss, 0.02)
         self.tick()                                                          # the price has not moved: nothing happens
@@ -733,6 +763,38 @@ class RealGridTests(unittest.TestCase):
         self.assertNotEqual(summary.get("orders"), {"all": "grid"})
         with self.assertRaises(ValueError):
             autopilot.set_config(self.store, {"grid": {"single_orders": "stop"}}, author="t")
+
+    def test_a_real_cycle_needs_a_fixed_lot_and_without_one_the_instrument_is_left_to_the_simulation(self):
+        autopilot.set_config(self.store, {"grid": {"fixed_lot": None}}, author="t")
+        self.tick()
+        self.assertIsNone(self.state())                                              # no fixed lot: nothing opens, nothing is sent
+        self.assertEqual(self.broker.sent, [])
+        kinds = [e["kind"] for e in self.store.journal.events(40)]
+        self.assertEqual(kinds.count("autopilot.grid_lot_required"), 1)
+        self.tick(seconds=120)
+        self.assertEqual([e["kind"] for e in self.store.journal.events(80)].count("autopilot.grid_lot_required"), 1)   # said once an hour
+        self.assertEqual(grid_status(self.store, autopilot.get_config(self.store))["needs_lot"], ["XAUUSD"])
+        autopilot.set_config(self.store, {"grid": {"fixed_lot": 0.05}}, author="t")  # the operator gives it a lot: the real grid opens
+        self.tick(seconds=130)
+        self.assertEqual((self.state()["sent"], self.state()["lot"]), (1, 0.05))
+        self.assertEqual(grid_status(self.store, autopilot.get_config(self.store))["needs_lot"], [])
+
+    def test_the_capital_table_can_still_size_real_cycles_when_the_operator_asks_for_it(self):
+        autopilot.set_config(self.store, {"grid": {"fixed_lot": None, "real_lot_from_capital": True, "lot_base": 0.07, "lot_per_capital": 0.0,
+                                                   "lot_multiplier": 1.0, "lot_max": 5.0}}, author="t")
+        self.tick()
+        self.assertEqual((self.state()["sent"], self.state()["lot"]), (1, 0.07))
+
+    def test_single_orders_are_paused_only_where_the_real_grid_has_a_lot_to_work_with(self):
+        plan = {"stop_distance": 1.0, "reward_multiple": 2.0, "horizon_bars": 48}
+        autopilot.set_config(self.store, {"grid": {"single_orders": "pause"}}, author="t")
+        summary = {}
+        self.pilot._execute_arms("XAUUSD", "c", plan, 300, autopilot.get_config(self.store), summary, at(2, 3))
+        self.assertEqual(summary["orders"], {"all": "grid"})                          # a fixed lot: the grid works it alone
+        autopilot.set_config(self.store, {"grid": {"fixed_lot": None}}, author="t")
+        summary = {}
+        self.pilot._execute_arms("XAUUSD", "c", plan, 300, autopilot.get_config(self.store), summary, at(2, 3))
+        self.assertNotEqual(summary.get("orders"), {"all": "grid"})                   # no lot: the grid opens nothing here, so the single order goes
 
     def test_the_interface_status_shows_the_cycle_and_the_day(self):
         self.tick()
