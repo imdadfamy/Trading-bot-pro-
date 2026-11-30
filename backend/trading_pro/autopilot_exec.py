@@ -56,6 +56,7 @@ class Executor:
     password: str | None = None
     terminal_path: str | None = None
     timeout_ms: int = 20000
+    portable: bool = False  # the terminal is a private copy of MetaTrader (see connect_demo)
     sleep: object = time.sleep
     live_wait_seconds: float = LIVE_WAIT_SECONDS
 
@@ -93,7 +94,7 @@ class Executor:
     def _connect(self):
         mt5 = ReadOnlyMT5(self.module, SEND_ALLOWED)
         account = connect_demo(mt5, expected_login=self.login, server=self.server, password=self.password,
-                               terminal_path=self.terminal_path, timeout_ms=self.timeout_ms)
+                               terminal_path=self.terminal_path, timeout_ms=self.timeout_ms, portable=self.portable)
         return mt5, account
 
     @staticmethod

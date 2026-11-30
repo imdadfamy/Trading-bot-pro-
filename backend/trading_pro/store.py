@@ -112,6 +112,8 @@ class ResearchStore:
             """)
             if "basket_id" not in [r[1] for r in db.execute("PRAGMA table_info(auto_orders)")]:
                 db.execute("ALTER TABLE auto_orders ADD COLUMN basket_id TEXT")  # additive: older rows keep NULL
+            if "is_main" not in [r[1] for r in db.execute("PRAGMA table_info(accounts)")]:  # which account the pilot works through
+                db.execute("ALTER TABLE accounts ADD COLUMN is_main INTEGER NOT NULL DEFAULT 0")
             for table in ("auto_orders", "grid_cycles"):  # which account an order or a cycle belongs to; every older row is the main account's
                 if "account_id" not in [r[1] for r in db.execute(f"PRAGMA table_info({table})")]:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN account_id TEXT NOT NULL DEFAULT 'principal'")

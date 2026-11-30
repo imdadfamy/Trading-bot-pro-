@@ -132,7 +132,7 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                 except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
                     return self._json(400, {"error": str(exc)})
             if urlsplit(self.path).path in ("/accounts", "/accounts/test", "/accounts/update", "/accounts/recheck", "/accounts/delete",
-                                            "/accounts/systems"):
+                                            "/accounts/systems", "/accounts/main"):
                 route, author = urlsplit(self.path).path, self.headers.get("X-Operator-Name", "local-operator")
                 try:
                     size = int(self.headers.get("Content-Length", "0"))
@@ -140,6 +140,9 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                         return self._json(413, {"error": "Invalid request size"})
                     body = json.loads(self.rfile.read(size))
                     accounts = service.accounts
+                    if route == "/accounts/main":
+                        return self._json(200, {"account": accounts.set_main(str(body.get("id", "")), author),
+                                                "restart": "Relance l'application : le pilote se connecte à ce compte au démarrage."})
                     if route == "/accounts/systems":
                         from . import autopilot
                         patch = body.get("patch") if isinstance(body.get("patch"), dict) else {}
@@ -264,14 +267,22 @@ def main():
     runner = None
     if not args.no_autopilot:
         from . import autopilot, autopilot_runtime
+        from .accounts import AccountService
+        folder = Path(args.database).resolve().parent
+        accounts = AccountService(service.store, folder / "vault", folder / "terminals")
+        main = None
         try:
-            fetch = autopilot_runtime.mt5_fetcher()
+            main = accounts.main_connection()  # the account chosen as main in the registry: its login, its password from the vault, its MetaTrader
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Compte principal du registre illisible, repli sur .env.local : {exc}")
+        try:
+            fetch = autopilot_runtime.mt5_fetcher(account=main)
         except (ImportError, RuntimeError) as exc:
             fetch = None
             print(f"Pilote automatique indisponible : {exc}")
         if fetch is not None:
             try:
-                executor = autopilot_runtime.mt5_executor()
+                executor = autopilot_runtime.mt5_executor(account=main)
             except (ImportError, RuntimeError):
                 executor = None
             pilot = autopilot.Autopilot(service.store, fetch=fetch,
@@ -279,15 +290,15 @@ def main():
                                         executor=executor, limits_provider=service.limits,
                                         risk_provider=lambda: service.settings()["settings"]["risk"])
             runner = autopilot.AutopilotRunner(pilot, report_dir=Path(args.database).parent / "reports")
-            from .accounts import AccountService
-            folder = Path(args.database).resolve().parent
-            service.accounts = AccountService(service.store, folder / "vault", folder / "terminals", lock=pilot._lock)
+            accounts.lock = pilot._lock  # one MetaTrader user at a time: a connection check never interrupts the pilot halfway
+            service.accounts = accounts
             pilot.accounts = service.accounts  # the other connected DEMO accounts run their own switched-on systems through the pilot's loop
-            try:
-                login, server, _ = autopilot_runtime.credentials_from_env()
-                service.accounts.ensure_primary(login=login, server=server, terminal_path=service.accounts.primary_terminal)
-            except (ValueError, RuntimeError, KeyError):
-                pass  # no account configured in .env.local: the registry simply starts empty
+            if main is None:
+                try:
+                    login, server, _ = autopilot_runtime.credentials_from_env()
+                    service.accounts.ensure_primary(login=login, server=server, terminal_path=service.accounts.primary_terminal)
+                except (ValueError, RuntimeError, KeyError):
+                    pass  # no account configured in .env.local either: the registry simply starts empty
             runner.start()  # follows the persisted mode: stays idle while it is "off", resumes after a restart
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(service, os.getenv("TIP_OPERATOR_KEY"), runner))
     print(f"Local API: http://127.0.0.1:{args.port} (read-only analysis, no broker orders)")

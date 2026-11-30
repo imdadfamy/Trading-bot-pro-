@@ -62,11 +62,15 @@ def _symbol_row(mt5, info) -> dict:
 
 
 def connect_demo(mt5: ReadOnlyMT5, *, expected_login: int, server: str, password: str | None,
-                 terminal_path: str | None = None, timeout_ms: int = 20000):
-    """Initialise the terminal, authenticate only if needed, and require the DEMO account. Returns the account."""
+                 terminal_path: str | None = None, timeout_ms: int = 20000, portable: bool = False):
+    """Initialise the terminal, authenticate only if needed, and require the DEMO account. Returns the account.
+
+    ``portable``: the terminal is a private copy that keeps its own data next to its program (it must be started that way if it is not running)."""
     options = {"timeout": timeout_ms}
     if terminal_path:
         options["path"] = terminal_path
+    if portable:
+        options["portable"] = True
     # First a quick attach without credentials: it succeeds when the terminal is already authorised.
     if not mt5.initialize(**{**options, "timeout": min(timeout_ms, 8000)}):
         code = mt5.last_error()[0]

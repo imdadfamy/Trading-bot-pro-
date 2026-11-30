@@ -793,7 +793,7 @@ function accountSystemsPanel(a, headers, noteEl, knownSymbols) {
 }
 function accountsPage() {
   const kindLabel={demo:"DÉMO",real:"RÉEL"};
-  append(content,info("Un compte connecté est vérifié auprès de MetaTrader : si tu annonces « réel » et que le compte est une démo (ou l'inverse), il est refusé. Sur chaque compte démo ajouté ici (case « Actif » cochée), tu peux activer la grille et régler ses paramètres à part des autres comptes ; l'analyse reste commune. Les comptes réels se connectent pour être observés : les ordres sur un compte réel ne sont pas encore autorisés."));
+  append(content,info("Un compte connecté est vérifié auprès de MetaTrader : si tu annonces « réel » et que le compte est une démo (ou l'inverse), il est refusé. Le compte principal est celui par lequel le pilote se connecte (le bouton « Faire de ce compte le compte principal » le change, après relance de l'application). Sur chaque autre compte démo ajouté ici (case « Actif » cochée), tu peux activer la grille et régler ses paramètres à part des autres comptes ; l'analyse reste commune. Les comptes réels se connectent pour être observés : les ordres sur un compte réel ne sont pas encore autorisés."));
   const top=card("Mes comptes MetaTrader");
   const [keyLabel,keyInput]=formLabel("Clé opérateur (affichée dans la fenêtre noire)","password","");keyInput.autocomplete="off";
   const load=node("button","","Afficher mes comptes");load.type="button";const note=node("div","form-note");const list=node("div","accounts-list");
@@ -814,7 +814,7 @@ function accountsPage() {
         append(item,head,node("div","form-note",check?`${num(check.balance)} ${check.currency} de solde · ${num(check.equity)} d'équité · levier ${check.leverage ?? "?"} · trading ${check.trading_allowed?"autorisé":"non autorisé"} · « Trading algo » ${check.algo_allowed?"allumé":"éteint"} · ${check.symbols_total} instruments · vérifié ${when(check.checked_at)}`:a.primary?"Compte configuré dans .env.local, utilisé par le pilote.":"Pas encore vérifié."),
           node("div","form-note",`MetaTrader : ${a.terminal||"—"}${a.dedicated_terminal?" (copie dédiée)":""} · mot de passe ${a.has_password?"enregistré et chiffré":"absent"}`));
         const actions=node("div","pilot-actions");
-        const [activeLabel,active]=checkLabel(a.primary?"Actif (compte principal)":"Actif : prend les positions des signaux",a.active);active.disabled=a.primary||a.access==="investor";
+        const [activeLabel,active]=checkLabel(a.primary?"Actif (compte principal : celui du pilote)":"Actif : prend les positions des signaux",a.active);active.disabled=a.primary||a.access==="investor";
         active.addEventListener("change",async()=>{try{await post("/accounts/update",{id:a.id,patch:{active:active.checked}});refresh();}catch(error){active.checked=!active.checked;note.textContent=friendly(error);}});
         append(actions,activeLabel);
         if(!a.primary){
@@ -823,7 +823,11 @@ function accountsPage() {
           const remove=node("button","danger","Supprimer");remove.type="button";
           remove.addEventListener("click",async()=>{if(typeof confirm==="function"&&!confirm(`Supprimer le compte « ${a.label} » ? Son mot de passe enregistré est effacé.`))return;
             try{await post("/accounts/delete",{id:a.id});refresh();}catch(error){note.textContent=friendly(error);}});
-          append(actions,again,remove);
+          const main=node("button","","Faire de ce compte le compte principal");main.type="button";
+          main.hidden=a.kind!=="demo"||a.access!=="trading"||!a.has_password;
+          main.addEventListener("click",async()=>{if(typeof confirm==="function"&&!confirm(`Faire de « ${a.label} » (${a.login}) le compte principal ? Le pilote (l'analyse, la grille et les ordres du compte principal) se connectera à partir de ce compte, avec le mot de passe enregistré, à la prochaine ouverture de l'application. Le compte configuré dans .env.local ne sera plus utilisé. L'historique des ordres reste celui du compte principal.`))return;
+            try{const data=await post("/accounts/main",{id:a.id});await refresh();note.textContent=data.restart||"Compte principal changé.";}catch(error){note.textContent=friendly(error);}});
+          append(actions,again,main,remove);
         }
         append(item,actions);if(!a.primary&&a.kind==="demo"&&a.access==="trading")append(item,accountSystemsPanel(a,headers,note,known));append(list,item);
       });

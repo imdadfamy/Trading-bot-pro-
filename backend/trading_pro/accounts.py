@@ -259,14 +259,51 @@ class AccountService:
         check = json.loads(row.get("last_check") or "null")
         path = row.get("terminal_path") or ""
         return {"id": row["account_id"], "label": row["label"], "kind": row["kind"], "login": row["login"], "server": row["server"],
-                "access": row["access"], "active": bool(row["active"]), "primary": row["secret_source"] == "env",
+                "access": row["access"], "active": bool(row["active"]), "primary": self._is_main(row),
                 "has_password": row["secret_source"] == "env" or self.vault.has(f"account-{row['account_id']}"),
                 "terminal": Path(path).parent.name if path else "", "dedicated_terminal": bool(row["dedicated"]),
                 "created_at": row["created_at"], "last_check": check}
 
+    @staticmethod
+    def _is_main(row: dict) -> bool:
+        """The main account is the one the pilot works through (its analysis connection and its orders): the account chosen as main, or, before any
+        was chosen, the one of .env.local."""
+        return bool(row.get("is_main")) or row.get("secret_source") == "env"
+
+    def main_account(self) -> dict | None:
+        rows = self._rows(self.store, "SELECT * FROM accounts WHERE is_main=1 OR secret_source='env' ORDER BY is_main DESC")
+        return rows[0] if rows else None
+
+    def main_connection(self) -> dict | None:
+        """What the pilot connects with, when a main account was chosen in the registry: its login, server, password (from the vault), MetaTrader
+        and whether that MetaTrader is a private copy. None when there is none (the pilot then reads .env.local, as before the accounts)."""
+        row = self.main_account()
+        if row is None or row["secret_source"] != "vault" or not self.vault.has(f"account-{row['account_id']}"):
+            return None
+        return {"account_id": row["account_id"], "login": int(row["login"]), "server": row["server"],
+                "password": self.vault.get(f"account-{row['account_id']}"), "terminal_path": row["terminal_path"] or None,
+                "portable": bool(row["dedicated"])}
+
+    def set_main(self, account_id: str, author: str) -> dict:
+        """Make an account of the registry the main one: the pilot connects through it from the next start. The account of .env.local is retired
+        from the registry (its password in .env.local is not used any more); the history stays: it is the main account's, whatever its name."""
+        row = self.get(account_id)
+        if self._is_main(row) and row["secret_source"] == "vault":
+            raise ValueError("Ce compte est déjà le compte principal")
+        if row["kind"] != "demo" or row["access"] != "trading":
+            raise ValueError("Le compte principal doit être un compte DÉMO avec le mot de passe de trading")
+        if not self.vault.has(f"account-{account_id}"):
+            raise ValueError("Mot de passe introuvable : remplace-le d'abord")
+        with self.store.journal.connect() as db:
+            db.execute("UPDATE accounts SET is_main=0")
+            db.execute("DELETE FROM accounts WHERE secret_source='env' AND account_id!=?", (account_id,))
+            db.execute("UPDATE accounts SET is_main=1, active=1 WHERE account_id=?", (account_id,))
+        self.store.journal.log("account.main_changed", account_id, {"label": row["label"], "login": row["login"], "author": author})
+        return self._public(self.get(account_id))
+
     def runnable(self) -> list[dict]:
         """The accounts whose systems may run: active, DEMO, with a password that can trade, and not the main account (the pilot runs that one)."""
-        return [r for r in self._rows(self.store, "SELECT * FROM accounts WHERE active=1 AND kind='demo' AND access='trading' AND secret_source='vault'")
+        return [r for r in self._rows(self.store, "SELECT * FROM accounts WHERE active=1 AND is_main=0 AND kind='demo' AND access='trading' AND secret_source='vault'")
                 if self.vault.has(f"account-{r['account_id']}")]
 
     # -- the systems of an account: what runs on it and with which settings
@@ -289,7 +326,7 @@ class AccountService:
 
     def systems(self, account_id: str) -> dict:
         row = self.get(account_id)
-        if row["secret_source"] == "env":
+        if self._is_main(row):
             raise ValueError("Le compte principal se règle dans les réglages de l'application")
         from . import autopilot
         from .autopilot_grid import grid_config, grid_status
@@ -307,7 +344,7 @@ class AccountService:
     def set_systems(self, account_id: str, patch: dict, author: str) -> dict:
         """Switch a system on or off for ONE account and set its parameters. Only the grid exists here for now."""
         row = self.get(account_id)
-        if row["secret_source"] == "env":
+        if self._is_main(row):
             raise ValueError("Le compte principal se règle dans les réglages de l'application")
         allowed = {"grid", "solo", "traded_symbols", "execution_arms", "instrument_risk", "opposite_signal_policy"}
         if not isinstance(patch, dict) or not patch or set(patch) - allowed:
@@ -352,8 +389,8 @@ class AccountService:
 
     def ensure_primary(self, *, login: int | None, server: str | None, terminal_path: str | None) -> None:
         """The account configured in .env.local becomes the first entry, unchanged: its password stays where it is."""
-        if not login or not server or self._rows(self.store, "SELECT 1 FROM accounts WHERE secret_source='env'"):
-            return
+        if not login or not server or self._rows(self.store, "SELECT 1 FROM accounts WHERE secret_source='env' OR is_main=1"):
+            return  # one already exists, or an account of the registry was chosen as main: .env.local is not read for it
         with self.store.journal.connect() as db:
             db.execute("INSERT INTO accounts(account_id,label,kind,login,server,access,terminal_path,secret_source,active,dedicated,created_at,last_check) "
                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -403,7 +440,9 @@ class AccountService:
         installed = {t["path"] for t in find_terminals()}
         if terminal not in installed:
             raise ValueError("Ce MetaTrader n'est pas dans la liste des MetaTrader installés")
-        if self.primary_terminal and Path(terminal) == Path(self.primary_terminal):
+        main = self.main_account()
+        in_use = (main or {}).get("terminal_path") or ""
+        if (in_use and Path(terminal) == Path(in_use)) or (main is None and self.primary_terminal and Path(terminal) == Path(self.primary_terminal)):
             raise ValueError("Ce MetaTrader est utilisé par le compte principal : choisis-en un autre ou une copie dédiée")
         return terminal, False
 
@@ -504,6 +543,8 @@ class AccountService:
         if "active" in patch:
             if not isinstance(patch["active"], bool):
                 raise ValueError("« Actif » doit être vrai ou faux")
+            if self._is_main(row):
+                raise ValueError("Le compte principal reste actif : il est celui du pilote")
             if patch["active"] and row["access"] == "investor":
                 raise ValueError("Un compte en lecture seule ne peut pas être actif : il ne peut passer aucun ordre")
             if patch["active"] and row["kind"] == "real":
@@ -529,6 +570,8 @@ class AccountService:
         row = self.get(account_id)
         if row["secret_source"] == "env":
             raise ValueError("Le compte principal est défini dans .env.local : il ne se supprime pas ici")
+        if self._is_main(row):
+            raise ValueError("Le compte principal ne se supprime pas : choisis d'abord un autre compte comme compte principal")
         self.vault.delete(f"account-{account_id}")
         if row["dedicated"]:
             self._discard_copy(account_id)

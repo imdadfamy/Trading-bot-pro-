@@ -28,7 +28,16 @@ def fetch_when_fresh(fetch_once, *, step_seconds: int, clock=time.time, sleep=ti
     return candles, meta
 
 
-def mt5_fetcher(*, module=None, environ=None, clock=time.time):
+def _connection(account, environ):
+    """(login, server, password, terminal path, portable) of the account the pilot works through: the main account of the registry, or, when
+    there is none yet, the one of .env.local (the way it worked before the accounts existed)."""
+    if account:
+        return int(account["login"]), account["server"], account["password"], account.get("terminal_path") or None, bool(account.get("portable"))
+    login, server, password = credentials_from_env(environ)
+    return login, server, password, (str(DEFAULT_TERMINAL) if DEFAULT_TERMINAL.is_file() else None), False
+
+
+def mt5_fetcher(*, module=None, environ=None, clock=time.time, account=None):
     """Return ``fetch(symbol, timeframe, count) -> (candles, meta)`` over the read-only MT5 history reader.
 
     The broker-clock offset is measured from a live tick and reused for an hour, so a closed market only
@@ -37,8 +46,7 @@ def mt5_fetcher(*, module=None, environ=None, clock=time.time):
     from . import mt5_history
     if module is None:
         import MetaTrader5 as module  # type: ignore
-    login, server, password = credentials_from_env(environ)
-    path = str(DEFAULT_TERMINAL) if DEFAULT_TERMINAL.is_file() else None
+    login, server, password, path, portable = _connection(account, environ)
     cache: dict[str, tuple[float, float]] = {}
     warmed: set[str] = set()
 
@@ -56,27 +64,26 @@ def mt5_fetcher(*, module=None, environ=None, clock=time.time):
         try:
             candles, meta = mt5_history.fetch(module, symbol=symbol, timeframe=timeframe, count=count,
                                               expected_login=login, server=server, password=password,
-                                              terminal_path=path, select=True, utc_offset_hours=offset)
+                                              terminal_path=path, select=True, utc_offset_hours=offset, portable=portable)
         except RuntimeError:
             if known is None or offset is not None:
                 raise
             candles, meta = mt5_history.fetch(module, symbol=symbol, timeframe=timeframe, count=count,
                                               expected_login=login, server=server, password=password,
-                                              terminal_path=path, select=True, utc_offset_hours=known[0])
+                                              terminal_path=path, select=True, utc_offset_hours=known[0], portable=portable)
         cache[symbol] = (meta["server_offset_hours"], clock())
         return candles, meta
 
     return fetch
 
 
-def mt5_executor(*, module=None, environ=None):
+def mt5_executor(*, module=None, environ=None, account=None):
     """The only automatic path to order_send. Built once per server process, used by the pilot thread alone."""
     from .autopilot_exec import Executor
     if module is None:
         import MetaTrader5 as module  # type: ignore
-    login, server, password = credentials_from_env(environ)
-    path = str(DEFAULT_TERMINAL) if DEFAULT_TERMINAL.is_file() else None
-    return Executor(module, login, server, password, path)
+    login, server, password, path, portable = _connection(account, environ)
+    return Executor(module, login, server, password, path, portable=portable)
 
 
 def model_setup_provider(service, environ=None):

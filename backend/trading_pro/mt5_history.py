@@ -52,14 +52,14 @@ def server_offset_seconds(mt5: ReadOnlyMT5, symbol: str, *, now_epoch: float, ex
 def fetch(module, *, symbol: str, timeframe: str, count: int, expected_login: int, server: str,
           password: str | None, terminal_path: str | None = None, select: bool = False,
           utc_offset_hours: float | None = None, now_epoch: float | None = None,
-          timeout_ms: int = 20000, wait_seconds: float = 8, sleep=time.sleep) -> tuple[list[Candle], dict]:
+          timeout_ms: int = 20000, wait_seconds: float = 8, sleep=time.sleep, portable: bool = False) -> tuple[list[Candle], dict]:
     if timeframe not in TIMEFRAMES:
         raise ValueError(f"Timeframe must be one of {', '.join(TIMEFRAMES)}")
     if not 2 <= count <= MAX_BARS:
         raise ValueError(f"Count must be between 2 and {MAX_BARS}")
     mt5 = ReadOnlyMT5(module)
     connect_demo(mt5, expected_login=expected_login, server=server, password=password,
-                 terminal_path=terminal_path, timeout_ms=timeout_ms)
+                 terminal_path=terminal_path, timeout_ms=timeout_ms, portable=portable)
     try:
         info = mt5.symbol_info(symbol)
         if info is None:

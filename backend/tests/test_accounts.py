@@ -247,6 +247,73 @@ class PrivateCopyStartTests(ServiceBase):
         self.assertFalse((Path(self.folder.name) / "terminals" / account["id"]).exists())
 
 
+class MainAccountTests(ServiceBase):
+    """The account the pilot works through is a choice of the registry: its login, its password from the vault, its MetaTrader."""
+
+    def setUp(self):
+        super().setUp()
+        self.service.ensure_primary(login=999, server="Deriv-Demo", terminal_path=str(self.source / "terminal64.exe"))
+        self.terminal.login = 555
+        self.account = self.service.create(spec(terminal="dedicated"), "t")
+
+    def test_until_an_account_is_chosen_the_pilot_keeps_reading_env_local_and_the_registry_shows_that_account_as_main(self):
+        self.assertIsNone(self.service.main_connection())                                   # nothing to connect with: .env.local is read
+        mains = [a["id"] for a in self.service.list()["accounts"] if a["primary"]]
+        self.assertEqual(mains, ["principal"])
+
+    def test_choosing_an_account_as_main_retires_the_env_one_and_gives_the_pilot_its_own_connection(self):
+        view = self.service.set_main(self.account["id"], "t")
+        self.assertTrue(view["primary"] and view["active"])
+        listing = self.service.list()["accounts"]
+        self.assertEqual([a["id"] for a in listing], [self.account["id"]])                  # the .env.local entry is gone
+        self.assertEqual([a["id"] for a in listing if a["primary"]], [self.account["id"]])
+        connection = self.service.main_connection()
+        self.assertEqual((connection["login"], connection["server"], connection["password"], connection["portable"]),
+                         (555, "Deriv-Demo", PASSWORD, True))
+        self.assertEqual(Path(connection["terminal_path"]).parent.name, self.account["id"])  # through ITS copy of MetaTrader, not the main install
+        self.service.ensure_primary(login=999, server="Deriv-Demo", terminal_path=str(self.source / "terminal64.exe"))
+        self.assertEqual([a["id"] for a in self.service.list()["accounts"]], [self.account["id"]])   # a restart does not bring .env.local back
+        self.assertIn("account.main_changed", [e["kind"] for e in self.store.journal.events(20)])
+        self.assertNotIn(PASSWORD, self.all_text())
+
+    def test_only_a_demo_trading_account_with_its_password_can_be_the_main_one(self):
+        self.terminal.login, self.terminal.trade_mode = 556, 2
+        real = self.service.create(spec(kind="real", login="556", label="Réel"), "t")
+        with self.assertRaises(ValueError):
+            self.service.set_main(real["id"], "t")
+        self.service.vault.delete(f"account-{self.account['id']}")
+        with self.assertRaises(ValueError):
+            self.service.set_main(self.account["id"], "t")                                   # its password is gone
+        with self.assertRaises(ValueError):
+            self.service.set_main("nope", "t")
+        self.assertEqual([a["id"] for a in self.service.list()["accounts"] if a["primary"]], ["principal"])   # nothing changed
+
+    def test_the_main_account_is_not_run_as_an_extra_account_and_cannot_be_switched_off_or_deleted(self):
+        self.service.update(self.account["id"], {"active": True}, "t")
+        self.assertEqual([r["account_id"] for r in self.service.runnable()], [self.account["id"]])
+        self.service.set_main(self.account["id"], "t")
+        self.assertEqual(self.service.runnable(), [])                                        # the pilot runs it itself
+        with self.assertRaises(ValueError):
+            self.service.systems(self.account["id"])                                          # its settings are the application's
+        with self.assertRaises(ValueError):
+            self.service.update(self.account["id"], {"active": False}, "t")
+        with self.assertRaises(ValueError) as ctx:
+            self.service.delete(self.account["id"], "t")
+        self.assertIn("compte principal", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            self.service.set_main(self.account["id"], "t")                                    # already main
+        self.assertTrue(self.service.update(self.account["id"], {"label": "Mon principal"}, "t")["primary"])   # but it can be renamed
+
+    def test_the_pilot_is_built_from_the_main_account_of_the_registry(self):
+        from trading_pro import autopilot_runtime
+        self.service.set_main(self.account["id"], "t")
+        executor = autopilot_runtime.mt5_executor(module=self.terminal, account=self.service.main_connection())
+        self.assertEqual((executor.login, executor.server, executor.password, executor.portable), (555, "Deriv-Demo", PASSWORD, True))
+        self.assertEqual(Path(executor.terminal_path).parent.name, self.account["id"])
+        legacy = autopilot_runtime.mt5_executor(module=self.terminal, environ={"TIP_MT5_DEMO_LOGIN": "999", "TIP_MT5_DEMO_SERVER": "Deriv-Demo"})
+        self.assertEqual((legacy.login, legacy.portable), (999, False))                      # without a main account: .env.local, as before
+
+
 class DuplicateAccountTests(ServiceBase):
     def test_the_same_broker_account_cannot_be_connected_twice_not_even_the_main_one(self):
         self.service.ensure_primary(login=555, server="Deriv-Demo", terminal_path=str(self.source / "terminal64.exe"))
