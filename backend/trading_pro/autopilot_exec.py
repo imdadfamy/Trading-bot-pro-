@@ -188,7 +188,8 @@ class Executor:
             return {"bid": tick.bid, "ask": tick.ask, "vpu": float(info.trade_tick_value) / float(info.trade_tick_size),
                     "equity": float(getattr(account, "equity", None) or getattr(account, "balance", 0)),
                     "digits": int(getattr(info, "digits", 2)), "volume_min": float(info.volume_min),
-                    "volume_step": float(info.volume_step), "volume_max": float(info.volume_max), "positions": rows}
+                    "volume_step": float(info.volume_step), "volume_max": float(info.volume_max), "positions": rows,
+                    "tick_size": float(info.trade_tick_size)}
         finally:
             mt5.shutdown()
 
@@ -432,6 +433,64 @@ class Executor:
         finally:
             mt5.shutdown()
         return results
+
+    def set_targets(self, store, moves: list[dict]) -> list[dict]:
+        """Bring the broker-side TARGET of the positions of a grid cycle to one common price (the stop is kept as it is).
+
+        Each move is ``{ticket, symbol, side, new_tp}``. The broker then closes every member at its own speed, whatever the pilot
+        is busy with. A target too close to the quote (the broker keeps a minimum distance) or on the wrong side is not sent:
+        the pilot's own follow-up closes the cycle at the market, and the previous target stays in place."""
+        try:
+            mt5, _ = self._connect()
+        except RuntimeError:
+            return [{"ticket": m["ticket"], "status": "no_connection"} for m in moves]
+        results = []
+        try:
+            positions = {getattr(p, "ticket", None): p for p in self._ours(mt5)}
+            for move in moves:
+                try:
+                    results.append(self._set_target_one(mt5, store, positions.get(move["ticket"]), move))
+                except Exception as exc:  # noqa: BLE001 - the old target stays; one bad position must not block the others
+                    store.journal.log("autopilot.target_set_failed", str(move["ticket"]),
+                                      {"symbol": move.get("symbol"), "error": type(exc).__name__, "message": str(exc)[:160]})
+                    results.append({"ticket": move["ticket"], "status": "failed"})
+        except Refused:
+            results += [{"ticket": m["ticket"], "status": "no_connection"} for m in moves[len(results):]]
+        finally:
+            mt5.shutdown()
+        return results
+
+    def _set_target_one(self, mt5, store, position, move) -> dict:
+        ticket = move["ticket"]
+        if position is None:
+            return {"ticket": ticket, "status": "not_open"}
+        long = getattr(position, "type", 0) == 0
+        sl, old_tp = getattr(position, "sl", 0) or 0, getattr(position, "tp", 0) or 0
+        if sl <= 0:
+            return {"ticket": ticket, "status": "unprotected"}  # never touch a position that has no stop: the follow-up deals with it
+        info, tick = mt5.symbol_info(position.symbol), mt5.symbol_info_tick(position.symbol)
+        if info is None or tick is None:
+            return {"ticket": ticket, "status": "no_quote"}
+        new_tp = float(move["new_tp"])
+        size = float(info.trade_tick_size)
+        digits = int(getattr(info, "digits", 2))
+        # a BUY target is measured from the bid and a SELL target from the ask: the broker's minimum distance, with a margin of a quarter
+        # (the spread is NOT added: right after the entries the target sits one spread above the bid, and that is allowed)
+        minimum = 1.25 * (getattr(info, "trade_stops_level", 0) or 0) * info.point
+        if (long and new_tp < tick.bid + minimum) or (not long and new_tp > tick.ask - minimum):
+            return {"ticket": ticket, "status": "too_close"}  # the price is at or past the target: the market close takes over
+        if abs(new_tp - old_tp) < size / 2:
+            return {"ticket": ticket, "status": "unchanged", "tp": old_tp}
+        request = {"action": getattr(mt5, "TRADE_ACTION_SLTP", 2), "symbol": position.symbol, "position": ticket,
+                   "sl": sl, "tp": round(round(new_tp / size) * size, digits), "magic": MAGIC}
+        check = mt5.order_check(request)
+        result = mt5.order_send(request) if check is not None and check.retcode == 0 else None
+        if result is None or getattr(result, "retcode", None) not in (10008, 10009):
+            reason = "check refused" if check is None or check.retcode != 0 else f"retcode {getattr(result, 'retcode', None)}"
+            store.journal.log("autopilot.target_set_failed", str(ticket), {"symbol": position.symbol, "old_tp": old_tp,
+                                                                         "new_tp": request["tp"], "reason": reason})
+            return {"ticket": ticket, "status": "refused"}
+        return {"ticket": ticket, "status": "set", "old_tp": old_tp, "new_tp": request["tp"]}
 
     def _move_one(self, mt5, store, position, move) -> dict:
         ticket = move["ticket"]

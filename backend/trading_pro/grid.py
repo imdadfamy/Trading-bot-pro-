@@ -8,6 +8,7 @@ ends. A new cycle then starts right away, until the target of the day, the loss 
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -216,6 +217,27 @@ def safe_distance(price: float, distance: float) -> float:
 def far_reward(price: float, distance: float) -> float:
     """The multiple of the stop distance for the far target that is never meant to be reached, kept above zero for a SELL."""
     return max(min(20.0, 0.4 * price / distance), 0.1) if distance > 0 else 20.0
+
+
+def target_price(side: str, entries: list[tuple[float, float]], per_unit: float, gain_money: float, tick: float = 0.0) -> float | None:
+    """The single price at which closing every position gains exactly ``gain_money`` (the broker-side target of every member).
+
+    A BUY closes on the bid and a SELL on the ask, like ``floating``. The price is rounded to the tick AWAY from the entries, so the
+    gain at the target is never below the wanted one. With no minimum gain the target is one tick beyond the average entry (the
+    cycle only closes in gain). None when there is nothing to compute."""
+    lots = sum(lot for _, lot in entries)
+    if not entries or lots <= 0 or per_unit <= 0:
+        return None
+    weighted = sum(lot * price for price, lot in entries) / lots
+    shift = max(gain_money, 0.0) / (per_unit * lots)
+    if shift <= 0 and tick > 0:
+        shift = tick
+    price = weighted + shift if side == "BUY" else weighted - shift
+    if tick > 0:
+        steps = price / tick
+        # a tiny tolerance keeps a price that is already on the grid from jumping one tick for a rounding error
+        price = (math.ceil(steps - 1e-9) if side == "BUY" else math.floor(steps + 1e-9)) * tick
+    return price
 
 
 def emergency_stop(side: str, entries: list[tuple[float, float]], per_unit: float, loss_money: float) -> float:

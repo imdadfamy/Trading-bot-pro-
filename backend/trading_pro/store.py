@@ -316,6 +316,12 @@ class ResearchStore:
             return float(db.execute("SELECT COALESCE(SUM(profit),0) FROM auto_orders WHERE basket_id=? AND state='closed'",
                                     (basket_id,)).fetchone()[0])
 
+    def basket_reasons(self, basket_id: str) -> list[str]:
+        """How the closed members of a basket ended at the broker (``stop``, ``objectif``, ``programme``...), oldest first."""
+        with self.journal.connect() as db:
+            return [r[0] or "" for r in db.execute("SELECT close_reason FROM auto_orders WHERE basket_id=? AND state='closed' "
+                                                   "ORDER BY closed_at", (basket_id,)).fetchall()]
+
     def open_orders(self) -> list[dict]:
         with self.journal.connect() as db:
             return [dict(r) for r in db.execute("SELECT * FROM auto_orders WHERE state='open' ORDER BY opened_at")]

@@ -20,6 +20,21 @@ def at(day, hour, minute=0, second=0):
 
 
 class PureTests(unittest.TestCase):
+    def test_the_broker_target_is_the_price_where_everything_together_gains_the_minimum_and_never_less(self):
+        entries = [(4000.0, 0.4), (3999.0, 0.4), (3998.5, 0.2)]
+        for side in ("BUY", "SELL"):
+            price = G.target_price(side, entries, 100.0, 10.0, 0.01)
+            bid, ask = (price, price + 0.3) if side == "BUY" else (price - 0.3, price)
+            gain = G.floating(side, entries, bid, ask, 100.0)
+            self.assertGreaterEqual(gain, 10.0 - 1e-6, side)                  # the gain at the target is never below the wanted one
+            self.assertLess(gain, 10.0 + 1.0 * 100.0 * 0.01 + 1e-6, side)     # and at most one tick above it
+            self.assertAlmostEqual(price, round(price, 2), places=9)         # on the tick
+        self.assertGreater(G.target_price("BUY", entries, 100.0, 10.0, 0.01), 3999.3)   # above the average entry (3999.3) for a BUY ...
+        self.assertLess(G.target_price("SELL", entries, 100.0, 10.0, 0.01), 3999.3)     # ... below it for a SELL
+        self.assertAlmostEqual(G.target_price("BUY", [(100.0, 1.0)], 1.0, 0.0, 0.5), 100.5)   # no minimum gain: one tick beyond
+        self.assertIsNone(G.target_price("BUY", [], 100.0, 10.0, 0.01))
+        self.assertIsNone(G.target_price("BUY", entries, 0.0, 10.0, 0.01))
+
     def test_lots_follow_the_capital_table_and_every_part_can_be_changed(self):
         self.assertEqual([G.lot_for(e, GRID) for e in (500, 1000, 1499, 1500, 2000, 4000, 10000, 50000)],
                          [0.02, 0.02, 0.02, 0.03, 0.04, 0.08, 0.2, 0.2])  # the last is capped at 0.20 per position
@@ -303,6 +318,7 @@ class FakeBroker:
         self.sent, self.moves, self.closed, self.refuse = [], [], [], False
         self.refuse_after = None
         self.quote_moved = 0  # the next N sends are refused because "the quote moved"
+        self.targets, self.target_status, self.close_reason = [], "set", "programme"  # broker-side targets: what was asked, how the broker answers
 
     def grid_view(self, symbol, offset_hours=0.0):
         rows = []
@@ -335,6 +351,17 @@ class FakeBroker:
         self.moves.append(moves)
         return [{"ticket": m["ticket"], "status": "moved"} for m in moves]
 
+    def set_targets(self, store, moves):
+        self.targets.append(moves)
+        out = []
+        for m in moves:
+            if self.target_status == "set":
+                for p in self.positions:
+                    if p["ticket"] == m["ticket"]:
+                        p["tp"] = m["new_tp"]
+            out.append({"ticket": m["ticket"], "status": self.target_status})
+        return out
+
     def close_tickets(self, store, tickets, *, reason):
         self.closed.append((list(tickets), reason))
         self.profit = {p["ticket"]: p["profit"] for p in self.grid_view("XAUUSD")["positions"]}
@@ -345,7 +372,7 @@ class FakeBroker:
         live = {p["ticket"] for p in self.positions}
         for row in store.open_orders():
             if row["position_ticket"] not in live:
-                store.close_order(row["decision_id"], state="closed", profit=self.profit.get(row["position_ticket"], 0.0), reason="programme", now=now)
+                store.close_order(row["decision_id"], state="closed", profit=self.profit.get(row["position_ticket"], 0.0), reason=self.close_reason, now=now)
         return {}
 
     def reprice(self, bid):
@@ -517,6 +544,87 @@ class RealGridTests(unittest.TestCase):
         self.assertGreater(price - plan["reward_multiple"] * plan["stop_distance"], 0)   # and a target a SELL could also have
         moves = self.broker.moves[-1]
         self.assertGreaterEqual(moves[0]["new_sl"], 0.5 * price - 1)            # the common emergency stop is clamped the same way
+
+    def test_a_target_is_placed_at_the_broker_once_the_cycle_can_close_and_moves_when_a_position_is_added(self):
+        self.tick()
+        self.assertEqual(self.broker.targets, [])                            # one position of two: the cycle cannot close yet, no target
+        self.broker.reprice(4000.0 - self.step * 1.1)
+        self.tick()                                                          # the second position opens: the cycle can close at gain
+        self.assertEqual(self.state()["sent"], 2)
+        moves = self.broker.targets[-1]
+        self.assertEqual(len(moves), 2)
+        self.assertEqual(len({m["new_tp"] for m in moves}), 1)               # one common price for every member
+        entries = [(p["price_open"], p["volume"]) for p in self.broker.positions]
+        target = moves[0]["new_tp"]
+        gain = G.floating("BUY", entries, target, target + 0.3, 100.0)
+        self.assertGreaterEqual(gain, 10.0 - 1e-6)                           # the broker closes the cycle at the minimum gain, not below
+        self.assertLess(gain, 10.0 + 0.2 * 100.0 * 0.01 + 1e-6)
+        events = [e for e in self.store.journal.events(60) if e["kind"] == "autopilot.grid_target"]
+        self.assertEqual(json.loads(events[0]["payload"])["results"], {"set": 2})
+        self.assertTrue(self.state()["tp"]["ok"])
+        before = len(self.broker.targets)
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.broker.targets), before)                   # already in place: nothing is asked again
+
+    def test_a_target_too_close_to_the_quote_is_tried_again_and_said_only_once(self):
+        self.broker.target_status = "too_close"
+        self.tick()
+        self.broker.reprice(4000.0 - self.step * 1.1)
+        self.tick()
+        self.assertFalse(self.state()["tp"]["ok"])
+        asked = len(self.broker.targets)
+        self.tick(seconds=1)
+        self.assertEqual(len(self.broker.targets), asked)                    # not at every look: a few seconds apart
+        self.tick(seconds=5)
+        self.assertEqual(len(self.broker.targets), asked + 1)                # tried again
+        events = [e for e in self.store.journal.events(80) if e["kind"] == "autopilot.grid_target"]
+        self.assertEqual(len(events), 1)                                     # the same refusal is journaled once, not at every look
+        self.broker.target_status = "set"
+        self.tick(seconds=5)
+        self.assertTrue(self.state()["tp"]["ok"])
+        self.assertEqual(len([e for e in self.store.journal.events(80) if e["kind"] == "autopilot.grid_target"]), 2)
+
+    def test_when_the_broker_closes_part_of_the_cycle_at_its_target_the_rest_is_closed_at_once(self):
+        self.tick()
+        self.broker.reprice(4000.0 - self.step * 1.1)
+        self.tick()
+        self.assertEqual(len(self.broker.positions), 2)
+        gone = self.broker.positions.pop(0)                                  # the broker target took one position
+        self.broker.profit = {gone["ticket"]: 6.0}
+        self.broker.close_reason = "objectif"
+        self.tick()
+        self.assertEqual(self.broker.closed[-1][1], "grid reste du cycle (objectif du courtier)")
+        self.assertEqual(len(self.broker.closed[-1][0]), 1)                  # the one still open
+        self.assertIsNone(self.state())
+        self.assertEqual(len(self.store.grid_cycles(kind="real")), 1)
+
+    def test_a_cycle_closed_at_the_broker_by_its_target_is_booked_as_a_target(self):
+        self.tick()
+        self.broker.reprice(4000.0 - self.step * 1.1)
+        self.tick()
+        orders = self.store.open_orders()
+        self.broker.positions = []                                            # both reached the common target
+        self.broker.profit = {o["position_ticket"]: 6.0 for o in orders}
+        self.broker.close_reason = "objectif"
+        self.tick()
+        rows = self.store.grid_cycles(kind="real")
+        self.assertEqual((rows[0]["reason"], rows[0]["pnl"]), ("objectif du courtier", 12.0))
+
+    def test_the_fast_lane_looks_only_at_open_real_cycles_and_closes_one_that_reached_its_gain(self):
+        self.assertFalse(self.engine.has_open_real())
+        self.assertEqual(self.engine.follow_open(), 0)
+        self.assertEqual(self.broker.sent, [])                               # the lane never opens a cycle
+        self.tick()
+        self.assertTrue(self.engine.has_open_real())
+        self.broker.reprice(4000.0 - self.step * 1.1)
+        self.engine.follow_open()                                            # a second position, found by the lane alone
+        self.assertEqual(self.state()["sent"], 2)
+        self.broker.reprice(4000.0 - self.step * 1.1 + self.step * 2.5)
+        self.clock["now"] += timedelta(seconds=2)
+        self.assertEqual(self.engine.follow_open(), 1)
+        self.assertEqual(self.broker.closed[-1][1], "grid objectif du cycle")
+        self.assertIsNone(self.state())
 
     def test_in_the_all_together_mode_the_cycle_opens_every_position_in_one_pass(self):
         autopilot.set_config(self.store, {"grid": {"open_mode": "all", "positions": 3, "close_min_positions": 3}}, author="t")

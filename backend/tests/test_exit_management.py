@@ -272,6 +272,7 @@ class BrokerMoveTests(ex.Base):
                 for p in self.positions:
                     if p.ticket == request["position"]:
                         p.sl = request["sl"]
+                        p.tp = request["tp"]
                 return NS(retcode=10009, order=0, deal=0, volume=0)
             return super().order_send(request)
 
@@ -324,6 +325,41 @@ class BrokerMoveTests(ex.Base):
         fake.positions = []
         self.assertEqual(self.move(fake, 1999.0)["status"], "not_open")
         self.assertEqual(self.move(self.fake(sl=0.0), 1999.0)["status"], "unprotected")
+
+    def target(self, fake, new_tp, side="BUY"):
+        return self.executor(fake).set_targets(self.store, [{"ticket": 555, "symbol": "XAUUSD", "side": side, "new_tp": new_tp}])[0]
+
+    def test_the_target_of_a_grid_member_is_brought_to_the_broker_and_the_stop_is_left_alone(self):
+        fake = self.fake()
+        result = self.target(fake, 2003.0)
+        self.assertEqual((result["status"], result["new_tp"]), ("set", 2003.0))
+        request = fake.sent[-1]
+        self.assertEqual((request["action"], request["position"], request["sl"], request["tp"]), (2, 555, 1997.0, 2003.0))
+        self.assertEqual((fake.positions[0].sl, fake.positions[0].tp), (1997.0, 2003.0))
+        self.assertEqual(fake.calls[-1], "shutdown")
+        sell = self.fake(long=False, sl=2003.0, tp=1994.0)
+        self.assertEqual((self.target(sell, 1997.0, side="SELL")["status"], sell.positions[0].tp), ("set", 1997.0))
+
+    def test_a_target_too_close_to_the_quote_or_already_in_place_is_not_sent(self):
+        fake = self.fake()
+        self.assertEqual(self.target(fake, 2000.2)["status"], "too_close")    # inside the broker minimum distance: the market close takes over
+        self.assertEqual(self.target(fake, 2000.4)["status"], "set")          # just outside it (the spread is not added to the minimum)
+        self.assertEqual(self.target(self.fake(), 2006.0)["status"], "unchanged")
+        self.assertEqual([r for r in self.fake().sent if r.get("action") == 2], [])
+        sell = self.fake(long=False, sl=2003.0, tp=1994.0)
+        self.assertEqual(self.target(sell, 2000.2, side="SELL")["status"], "too_close")
+        self.assertEqual(sell.positions[0].tp, 1994.0)
+
+    def test_a_refused_target_keeps_the_old_one_and_a_missing_or_unprotected_position_is_left_alone(self):
+        fake = self.fake(check_code=10016)
+        self.assertEqual(self.target(fake, 2003.0)["status"], "refused")
+        self.assertEqual(fake.positions[0].tp, 2006.0)
+        self.assertFalse(self.store.killed())
+        self.assertIn("autopilot.target_set_failed", self.kinds())
+        gone = self.fake()
+        gone.positions = []
+        self.assertEqual(self.target(gone, 2003.0)["status"], "not_open")
+        self.assertEqual(self.target(self.fake(sl=0.0), 2003.0)["status"], "unprotected")
 
     def test_the_close_reason_says_when_the_stop_had_been_moved(self):
         fake = self.Fake()

@@ -8,6 +8,7 @@ The direction of each cycle comes from the director's analysis (the "forced" var
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -39,6 +40,8 @@ class GridEngine:
         self.pilot = pilot
         self.store = pilot.store
         self._last_sim: dict[str, datetime] = {}
+        # The pilot loop and its fast lane both follow the open real cycles: one at a time, so a cycle is never closed twice.
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------ small helpers
     def _get(self, key, default=None):
@@ -69,12 +72,41 @@ class GridEngine:
         now = self.pilot.clock()
         sess = G.session(now, grid)
         if self.pilot.executor is not None and (grid["enabled"] or self._get(f"grid:real:{symbol}")):
-            self._real(symbol, config, grid, sess, now)
+            with self._lock:
+                self._real(symbol, config, grid, sess, now)
         if grid["simulate"]:
             last = self._last_sim.get(symbol)
             if last is None or (now - last).total_seconds() >= 20:
                 self._last_sim[symbol] = now
                 self._sims(symbol, config, grid, now)
+
+    def has_open_real(self) -> bool:
+        return any(self._get(f"grid:real:{symbol}") for symbol in grid_config(get_config(self.store))["symbols"])
+
+    def follow_open(self) -> int:
+        """Fast lane, run between two passes of the pilot loop: look again at the REAL cycles that are open, nothing else.
+
+        The pilot loop does a lot in one pass (account, positions, every grid, the range module, the analysis of every instrument), so
+        an open cycle could go several seconds without being looked at. The close at gain is also placed at the broker as a target
+        (see ``_ensure_target``); this lane is the second line, for what the broker cannot do (the end of the session, an
+        announcement, the day loss, a target that was too close to be placed)."""
+        if self.pilot.executor is None:
+            return 0
+        config = get_config(self.store)
+        grid = grid_config(config)
+        looked = 0
+        for symbol in grid["symbols"]:
+            if not self._get(f"grid:real:{symbol}"):
+                continue
+            own = G.for_symbol(grid, symbol)
+            now = self.pilot.clock()
+            try:
+                with self._lock:
+                    self._real(symbol, config, own, G.session(now, own), now)
+                looked += 1
+            except Exception as exc:  # noqa: BLE001 - the lane must never stop
+                self._log("autopilot.error", f"grid-fast:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
+        return looked
 
     def _halted(self, when, grid, symbol, *, strict: bool) -> str | None:
         """A scheduled US announcement (gold only): the day it is forbidden, or the minutes before it."""
@@ -319,6 +351,16 @@ class GridEngine:
             if not booked:
                 self._finish_real(symbol, grid, state, day, now)
             return
+        if state.get("tp") and len([t for t in booked if t]) > len(live):
+            # Some members were closed at the broker (the common target or stop was reached) while others are still open: the cycle is
+            # one unit, so what is left closes now, at the market, instead of going on without the positions that made it.
+            pilot.reconcile_orders()
+            reasons = store.basket_reasons(state["id"])
+            label = "reste du cycle (objectif du courtier)" if "objectif" in reasons else "reste du cycle (fermé chez le courtier)"
+            self._close_real(symbol, state, live, label, round(sum(p["profit"] for p in live), 2))
+            if not any(o.get("basket_id") == state["id"] for o in store.open_orders()):
+                self._finish_real(symbol, grid, state, day, now)
+            return
         entries = [(p["price_open"], p["volume"]) for p in sorted(live, key=lambda p: p["time"])]
         cycle = {"side": state["side"], "step": state["step"], "lot": state["lot"], "equity0": state["equity0"], "entries": entries}
         floating_now = round(sum(p["profit"] for p in live), 2)
@@ -341,6 +383,8 @@ class GridEngine:
             self._add_real(symbol, config, grid, now, state, view, live, halt)  # complete the cycle asked for, without waiting for a step
         elif decision["adds"] and allow_new:
             self._add_real(symbol, config, grid, now, state, view, live, halt)
+        else:
+            self._ensure_target(symbol, state, grid, now, live=live, view=view)
 
     def _start_real(self, symbol, config, grid, now, view, day) -> None:
         store, pilot = self.store, self.pilot
@@ -391,10 +435,12 @@ class GridEngine:
                     break  # a refusal leaves a smaller cycle, which then works like a progressive one
         self._log("autopilot.grid_started", cycle_id, {"symbol": symbol, "side": state["side"], "step": state["step"], "lot": lot,
                                                        "positions": state["sent"], "votes": entry["votes"]})
+        self._ensure_target(symbol, state, grid, now)
 
     def _add_real(self, symbol, config, grid, now, state, view, live, halt) -> None:
         if self._send_member(symbol, config, grid, now, state, view, live, halt):
             self._log("autopilot.grid_added", state["id"], {"symbol": symbol, "positions": state["sent"]})
+            self._ensure_target(symbol, state, grid, now)
 
     def _send_member(self, symbol, config, grid, now, state, view, live, halt) -> bool:
         """Open the next position of the cycle with the cycle's own limits, then tighten every position's emergency stop."""
@@ -458,6 +504,48 @@ class GridEngine:
         except Exception as exc:  # noqa: BLE001 - the positions keep the stop they were opened with
             self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
 
+    def _ensure_target(self, symbol, state, grid, now, *, live=None, view=None) -> None:
+        """Once the cycle may close at gain, put ONE common target on every position at the broker.
+
+        The gain of the cycle is reached the moment the price touches it, and gold or a spike index can stay there for a second only:
+        the broker closes at that speed, the pilot (a look every few seconds) cannot. The price is the one where all the open positions
+        together gain the minimum gain; it moves when a position is added. A target too close to the quote is not placed (the pilot's own
+        close at the market takes over), and is tried again at the next look."""
+        pilot = self.pilot
+        try:
+            executor = pilot.executor
+            if not hasattr(executor, "set_targets"):
+                return
+            if view is None or live is None:
+                with pilot._lock:
+                    view = executor.grid_view(symbol, pilot.offset_hours)
+                live, _ = self._members(state, view)
+            if len(live) < grid["close_min_positions"] or not live:
+                return
+            previous = state.get("tp") or {}
+            attempted = _parse(previous["at"]) if previous.get("at") else None
+            if previous.get("n") == len(live) and (previous.get("ok") or (attempted and (now - attempted).total_seconds() < 3)):
+                return  # this many positions already carry their target, or it was tried a moment ago
+            gain = G.min_gain_money(grid, state["equity0"])
+            tick = view.get("tick_size") or 10 ** -int(view.get("digits", 2))
+            price = G.target_price(state["side"], [(p["price_open"], p["volume"]) for p in live], view["vpu"], gain, tick)
+            if price is None or price <= 0:
+                return
+            moves = [{"ticket": p["ticket"], "symbol": symbol, "side": state["side"], "new_tp": price} for p in live]
+            with pilot._lock:
+                results = executor.set_targets(self.store, moves)
+            counts: dict[str, int] = {}
+            for item in results:
+                counts[item.get("status", "?")] = counts.get(item.get("status", "?"), 0) + 1
+            ok = all(item.get("status") in ("set", "unchanged") for item in results) and len(results) == len(live)
+            state["tp"] = {"n": len(live), "price": round(price, int(view.get("digits", 2))), "ok": ok, "at": now.isoformat(), "counts": counts}
+            self._put(f"grid:real:{symbol}", state)
+            if ok or counts != previous.get("counts"):  # a refusal repeated at every look would flood the journal: say it once
+                self._log("autopilot.grid_target", state["id"], {"symbol": symbol, "price": state["tp"]["price"], "positions": len(live),
+                                                                 "gain": round(gain, 2), "results": counts})
+        except Exception as exc:  # noqa: BLE001 - the positions keep the target they have; the pilot's close at the market still works
+            self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
+
     def _close_real(self, symbol, state, live, reason, floating_now) -> None:
         pilot = self.pilot
         with pilot._lock:
@@ -470,7 +558,9 @@ class GridEngine:
 
     def _finish_real(self, symbol, grid, state, day, now) -> None:
         pnl = self.store.basket_realised(state["id"])
-        reason = state.get("closing") or "stop du courtier"
+        reason = state.get("closing")
+        if not reason:  # closed by the broker itself: the target of the cycle, or the common emergency stop
+            reason = "objectif du courtier" if "objectif" in self.store.basket_reasons(state["id"]) else "stop du courtier"
         self.store.record_grid_cycle(cycle_id=state["id"], kind="real", variant="real", symbol=symbol, started_at=state["started_at"],
                                      ended_at=now.isoformat(), side=state["side"], positions=state["sent"], step=state["step"],
                                      lot=state["lot"], equity0=state["equity0"], pnl=pnl, reason=reason,

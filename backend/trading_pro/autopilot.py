@@ -1073,6 +1073,8 @@ class AutopilotRunner:
         self._thread: threading.Thread | None = None
         self._next_check: dict[str, datetime] = {}
         self._last_reconcile: datetime | None = None
+        self.fast_seconds = 2.0  # how often the open REAL grid cycles are looked at again between two passes of the loop
+        self._fast_thread: threading.Thread | None = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -1080,6 +1082,21 @@ class AutopilotRunner:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="autopilot", daemon=True)
         self._thread.start()
+        self._fast_thread = threading.Thread(target=self._fast_loop, name="autopilot-grid-fast", daemon=True)
+        self._fast_thread.start()
+
+    def _fast_loop(self) -> None:
+        """The fast lane: an open real grid cycle is looked at every couple of seconds, whatever the loop is busy with."""
+        while not self._stop.wait(self.fast_seconds):
+            try:
+                engine = self.autopilot.grid_engine()
+                if engine.has_open_real():
+                    engine.follow_open()
+            except Exception as exc:  # noqa: BLE001 - never let the lane die silently
+                try:
+                    self.autopilot.store.journal.log("autopilot.error", "grid-fast", {"error": type(exc).__name__, "message": str(exc)[:200]})
+                except Exception:  # noqa: BLE001
+                    pass
 
     def stop(self) -> None:
         self._stop.set()
