@@ -159,6 +159,7 @@ def _newest_log(folder: Path) -> str:
 
 
 FIRST_START_DONE = "full recompilation has been finished"
+NEW_COPY_TIMEOUT_MS = 60000
 READY_PAUSE = 8.0  # seconds, once the first start is done, for the connection service to open
 
 
@@ -382,6 +383,14 @@ class AccountService:
         return {"label": label, "kind": kind, "access": access, "login": login, "server": server, "password": password,
                 "terminal": spec.get("terminal") or "dedicated"}
 
+    def _refuse_duplicate(self, spec: dict) -> None:
+        """One broker account is connected once: two entries on the same login and server would send orders to the same account twice,
+        and the positions and the losses of one would be counted as the other's."""
+        for row in self._rows(self.store, "SELECT label, login, server FROM accounts"):
+            if int(row["login"]) == spec["login"] and str(row["server"]).strip().lower() == spec["server"].strip().lower():
+                raise ValueError(f"Ce compte (identifiant {spec['login']}, serveur {row['server']}) est déjà connecté sous le nom « {row['label']} ». "
+                                 "Pour tester un système à part, connecte un AUTRE compte démo du courtier (un identifiant différent).")
+
     def _terminal(self, terminal: str, account_id: str, *, create: bool) -> tuple[str | None, bool]:
         """(path, dedicated). "dedicated" makes a private copy of the main MetaTrader; otherwise the path of an installed one."""
         if terminal == "dedicated":
@@ -400,8 +409,10 @@ class AccountService:
 
     def _check(self, spec, path, portable) -> dict:
         module = self._mt5()
+        # A private copy that has never connected must first find the broker's servers (about 20 s on 30 Nov 2026): it gets a minute, not 20 s.
         run = lambda: check_connection(module, kind=spec["kind"], login=spec["login"], server=spec["server"], password=spec["password"],
-                                       terminal_path=path, portable=portable, access=spec["access"])
+                                       terminal_path=path, portable=portable, access=spec["access"],
+                                       timeout_ms=NEW_COPY_TIMEOUT_MS if portable else 20000)
         if self.lock is not None:
             with self.lock:  # one MetaTrader user at a time: the pilot is never interrupted halfway
                 return run()
@@ -438,6 +449,7 @@ class AccountService:
     def test(self, raw: dict) -> dict:
         """Connect with what was typed, show what was found, save nothing."""
         spec = self._spec(raw)
+        self._refuse_duplicate(spec)
         path, dedicated = self._terminal(spec["terminal"], "test", create=False)
         if dedicated:
             raise ValueError("Pour tester sans enregistrer, choisis un MetaTrader déjà installé ; la copie dédiée est créée à l'enregistrement")
@@ -445,6 +457,7 @@ class AccountService:
 
     def create(self, raw: dict, author: str) -> dict:
         spec = self._spec(raw)
+        self._refuse_duplicate(spec)
         account_id = uuid.uuid4().hex[:12]
         self._purge_orphans()
         path, dedicated = self._terminal(spec["terminal"], account_id, create=True)

@@ -196,6 +196,7 @@ class PrivateCopyStartTests(ServiceBase):
         self.terminal.initialize = lambda **o: (order.append(("check", bool(self.started))), original(**o))[1]
         account = self.service.create(spec(terminal="dedicated"), "t")
         self.assertEqual(len(self.started), 1)
+        self.assertEqual(self.terminal.init_calls[-1]["timeout"], 60000)             # a copy that has never connected has to find the servers first
         self.assertEqual(self.started[0].parent.name, account["id"])
         self.assertEqual(order, [("check", True)])                                   # the connection was tried after the copy was started
         self.assertEqual(self.stopped, [])                                           # and the copy stays open: the account uses it
@@ -246,6 +247,26 @@ class PrivateCopyStartTests(ServiceBase):
         self.assertFalse((Path(self.folder.name) / "terminals" / account["id"]).exists())
 
 
+class DuplicateAccountTests(ServiceBase):
+    def test_the_same_broker_account_cannot_be_connected_twice_not_even_the_main_one(self):
+        self.service.ensure_primary(login=555, server="Deriv-Demo", terminal_path=str(self.source / "terminal64.exe"))
+        with self.assertRaises(ValueError) as ctx:
+            self.service.create(spec(), "t")                                          # login 555 on Deriv-Demo is the main account's
+        self.assertIn("déjà connecté", str(ctx.exception))
+        self.assertIn("AUTRE compte", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            self.service.test(spec(server="deriv-demo"))                              # the server name is compared without case
+        self.assertEqual([a["id"] for a in self.service.list()["accounts"]], ["principal"])
+        self.terminal.login = 556
+        other = self.service.create(spec(login="556", label="Autre"), "t")            # another login is fine
+        self.assertEqual(other["login"], 556)
+        with self.assertRaises(ValueError):
+            self.service.create(spec(login="556", label="Encore"), "t")
+        self.terminal.login = 557
+        elsewhere = self.service.create(spec(login="557", server="Autre-Serveur", label="Ailleurs"), "t")
+        self.assertEqual(elsewhere["login"], 557)
+
+
 class RegistryTests(ServiceBase):
     def test_a_demo_account_is_connected_checked_and_listed_without_its_password(self):
         account = self.service.create(spec(), "t")
@@ -267,8 +288,9 @@ class RegistryTests(ServiceBase):
         self.terminal.trade_mode = 2                                              # the same account, really a real one
         account = self.service.create(spec(kind="real", label="Réel"), "t")
         self.assertEqual((account["kind"], account["active"]), ("real", False))   # never active on its own
+        self.terminal.login = 556
         with self.assertRaises(KindMismatch):
-            self.service.create(spec(kind="demo", label="Faux démo"), "t")
+            self.service.create(spec(kind="demo", label="Faux démo", login="556"), "t")
 
     def test_a_private_copy_of_metatrader_is_made_without_its_history_and_removed_when_the_connection_fails(self):
         account = self.service.create(spec(terminal="dedicated"), "t")
@@ -283,7 +305,7 @@ class RegistryTests(ServiceBase):
         self.service._module = lambda: failing
         before = set(p.name for p in (Path(self.folder.name) / "terminals").iterdir())
         with self.assertRaises(RuntimeError):
-            self.service.create(spec(terminal="dedicated", label="Raté"), "t")
+            self.service.create(spec(terminal="dedicated", label="Raté", login="556"), "t")
         self.assertEqual(set(p.name for p in (Path(self.folder.name) / "terminals").iterdir()), before)   # no half-made copy
         self.assertEqual(len(self.service.list()["accounts"]), 1)
 
@@ -399,6 +421,9 @@ class HttpTests(ServiceBase):
         for method, path in (("GET", "/accounts"), ("POST", "/accounts"), ("POST", "/accounts/test"), ("POST", "/accounts/update"),
                              ("POST", "/accounts/recheck"), ("POST", "/accounts/delete")):
             self.assertEqual(self.call(method, path, {} if method == "POST" else None)[0], 403, path)
+        code, text = self.call("POST", "/accounts/test", spec(), key="secret-key")           # tested before it is saved
+        self.assertEqual((code, json.loads(text)["check"]["kind"]), (200, "demo"))
+        self.assertNotIn(PASSWORD, text)
         code, text = self.call("POST", "/accounts", spec(), key="secret-key")
         self.assertEqual(code, 201)
         self.assertNotIn(PASSWORD, text)
@@ -406,17 +431,15 @@ class HttpTests(ServiceBase):
         code, text = self.call("GET", "/accounts", key="secret-key")
         self.assertEqual((code, json.loads(text)["accounts"][0]["id"]), (200, ident))
         self.assertNotIn(PASSWORD, text)
-        code, text = self.call("POST", "/accounts/test", spec(), key="secret-key")
-        self.assertEqual((code, json.loads(text)["check"]["kind"]), (200, "demo"))
-        self.assertNotIn(PASSWORD, text)
         code, text = self.call("POST", "/accounts/update", {"id": ident, "patch": {"active": True}}, key="secret-key")
         self.assertEqual((code, json.loads(text)["account"]["active"]), (200, True))
-        code, text = self.call("POST", "/accounts", spec(kind="real"), key="secret-key")        # the account is a demo: refused
+        self.terminal.login = 556                                                              # another account, which is a demo too
+        code, text = self.call("POST", "/accounts", spec(kind="real", login="556"), key="secret-key")        # announced real: refused
         self.assertEqual(code, 400)
         self.assertIn("DÉMO", text)
         self.assertNotIn(PASSWORD, text)
         self.terminal.fail_code = -6
-        code, text = self.call("POST", "/accounts", spec(label="Autre"), key="secret-key")
+        code, text = self.call("POST", "/accounts", spec(label="Autre", login="558"), key="secret-key")   # a new account whose connection is refused
         self.assertEqual(code, 409)
         self.assertNotIn(PASSWORD, text)
         self.assertEqual(self.call("POST", "/accounts/delete", {"id": ident}, key="secret-key")[0], 200)
