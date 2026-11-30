@@ -145,14 +145,14 @@ def _real(store: ResearchStore, since: str, until: str) -> dict:
     with store.journal.connect() as db:
         singles = [dict(r) for r in db.execute(
             "SELECT symbol, COUNT(*) AS n, ROUND(SUM(profit),2) AS net, ROUND(AVG(profit>0),3) AS win FROM auto_orders "
-            "WHERE state='closed' AND basket_id IS NULL AND opened_at>=? AND opened_at<? GROUP BY symbol", (since, until))]
+            "WHERE account_id='principal' AND state='closed' AND basket_id IS NULL AND opened_at>=? AND opened_at<? GROUP BY symbol", (since, until))]
         reasons = {r["close_reason"]: {"n": r["n"], "net": r["net"]} for r in db.execute(
             "SELECT close_reason, COUNT(*) AS n, ROUND(SUM(profit),2) AS net FROM auto_orders "
-            "WHERE state='closed' AND basket_id IS NULL AND opened_at>=? AND opened_at<? GROUP BY close_reason", (since, until))}
+            "WHERE account_id='principal' AND state='closed' AND basket_id IS NULL AND opened_at>=? AND opened_at<? GROUP BY close_reason", (since, until))}
         groups = [dict(r) for r in db.execute(
             "SELECT substr(basket_id,1,8) AS id, symbol, COUNT(*) AS members, MIN(opened_at) AS opened, MAX(closed_at) AS closed, "
             "ROUND(SUM(profit),2) AS profit, GROUP_CONCAT(DISTINCT close_reason) AS reason FROM auto_orders "
-            "WHERE basket_id IS NOT NULL AND state='closed' AND opened_at>=? AND opened_at<? GROUP BY basket_id ORDER BY opened", (since, until))]
+            "WHERE account_id='principal' AND basket_id IS NOT NULL AND state='closed' AND opened_at>=? AND opened_at<? GROUP BY basket_id ORDER BY opened", (since, until))]
     groups_total = round(sum(b["profit"] or 0 for b in groups), 2)
     return {"single_orders": singles, "single_net": round(sum(s["net"] or 0 for s in singles), 2),
             "single_close_reasons": reasons, "groups": groups, "groups_net": groups_total,

@@ -210,6 +210,81 @@ class AccountService:
                 "terminal": Path(path).parent.name if path else "", "dedicated_terminal": bool(row["dedicated"]),
                 "created_at": row["created_at"], "last_check": check}
 
+    def runnable(self) -> list[dict]:
+        """The accounts whose systems may run: active, DEMO, with a password that can trade, and not the main account (the pilot runs that one)."""
+        return [r for r in self._rows(self.store, "SELECT * FROM accounts WHERE active=1 AND kind='demo' AND access='trading' AND secret_source='vault'")
+                if self.vault.has(f"account-{r['account_id']}")]
+
+    # -- the systems of an account: what runs on it and with which settings
+    def _scoped(self, account_id: str):
+        from .account_scope import ScopedStore
+        return ScopedStore(self.store, account_id)
+
+    def _profile(self, account_id: str):
+        """The account's own settings, created on first use: the real grid only (its simulations belong to the main account), no instrument yet,
+        switched off."""
+        from . import autopilot
+        scoped = self._scoped(account_id)
+        if scoped.state_get("autopilot_config") is None:
+            main = autopilot.get_config(self.store)
+            autopilot.set_config(scoped, {"grid": {"enabled": False, "simulate": False, "symbols": []}, "solo": {"enabled": False},
+                                          "traded_symbols": [],  # no instrument for the single orders until the operator picks some
+                                          "execution_arms": main["execution_arms"], "opposite_signal_policy": main["opposite_signal_policy"],
+                                          "instrument_risk": main["instrument_risk"]}, author="system")
+        return scoped
+
+    def systems(self, account_id: str) -> dict:
+        row = self.get(account_id)
+        if row["secret_source"] == "env":
+            raise ValueError("Le compte principal se règle dans les réglages de l'application")
+        from . import autopilot
+        from .autopilot_grid import grid_config, grid_status
+        scoped = self._profile(account_id)
+        config = autopilot.get_config(scoped)
+        grid = grid_config(config)
+        return {"account": account_id, "runs": any(r["account_id"] == account_id for r in self.runnable()),
+                "grid": {key: grid[key] for key in grid}, "grid_status": grid_status(scoped, config),
+                "solo": {"enabled": bool((config.get("solo") or {}).get("enabled")), "execution_arms": config["execution_arms"],
+                         "traded_symbols": config["traded_symbols"] or [], "instrument_risk": config["instrument_risk"],
+                         "opposite_signal_policy": config["opposite_signal_policy"]},
+                "solo_status": {"open": [{"symbol": o["symbol"], "side": o["side"], "volume": o["volume"], "opened_at": o["opened_at"]}
+                                         for o in scoped.open_orders() if not o.get("basket_id")]}}
+
+    def set_systems(self, account_id: str, patch: dict, author: str) -> dict:
+        """Switch a system on or off for ONE account and set its parameters. Only the grid exists here for now."""
+        row = self.get(account_id)
+        if row["secret_source"] == "env":
+            raise ValueError("Le compte principal se règle dans les réglages de l'application")
+        allowed = {"grid", "solo", "traded_symbols", "execution_arms", "instrument_risk", "opposite_signal_policy"}
+        if not isinstance(patch, dict) or not patch or set(patch) - allowed:
+            raise ValueError("Systèmes réglables sur un compte : grid, solo (ordres simples)")
+        from . import autopilot
+        scoped = self._profile(account_id)
+        solo_on = isinstance(patch.get("solo"), dict) and patch["solo"].get("enabled") is True
+        grid_on = isinstance(patch.get("grid"), dict) and patch["grid"].get("enabled") is True
+        if solo_on and grid_on:
+            raise ValueError("Active un système à la fois sur un compte")
+        if solo_on:
+            if not any(r["account_id"] == account_id for r in self.runnable()):
+                raise ValueError("Ce compte ne peut pas passer d'ordres : il doit être actif, DÉMO, avec le mot de passe de trading")
+            traded = patch.get("traded_symbols", autopilot.get_config(scoped)["traded_symbols"])
+            if not traded:
+                raise ValueError("Choisis au moins un instrument pour les ordres simples de ce compte")
+            if not patch.get("execution_arms", autopilot.get_config(scoped)["execution_arms"]):
+                raise ValueError("Choisis la méthode qui passe les ordres de ce compte")
+        grid = patch.get("grid") or {}
+        if grid.get("enabled") is True:
+            if not any(r["account_id"] == account_id for r in self.runnable()):
+                raise ValueError("Ce compte ne peut pas passer d'ordres : il doit être actif, DÉMO, avec le mot de passe de trading")
+            symbols = grid.get("symbols", autopilot.get_config(scoped)["grid"]["symbols"])
+            if not symbols:
+                raise ValueError("Choisis au moins un instrument pour la grille de ce compte")
+        if grid.get("simulate") is True:
+            raise ValueError("Les simulations de la grille se règlent sur le compte principal : un compte ne fait que du réel")
+        autopilot.set_config(scoped, {k: v for k, v in patch.items() if k != "grid" or v}, author=author)
+        self.store.journal.log("account.systems_changed", account_id, {"patch": patch, "author": author})
+        return self.systems(account_id)
+
     def list(self) -> dict:
         rows = self._rows(self.store, "SELECT * FROM accounts ORDER BY created_at")
         return {"accounts": [self._public(r) for r in rows], "terminals": find_terminals(),
@@ -334,6 +409,9 @@ class AccountService:
                 raise ValueError("« Actif » doit être vrai ou faux")
             if patch["active"] and row["access"] == "investor":
                 raise ValueError("Un compte en lecture seule ne peut pas être actif : il ne peut passer aucun ordre")
+            if patch["active"] and row["kind"] == "real":
+                raise ValueError("Les ordres sur un compte RÉEL ne sont pas encore autorisés (étape 5 du plan des comptes) : "
+                                 "le compte reste connecté pour être observé")
             changes["active"] = int(patch["active"])
         if patch.get("password"):
             if row["secret_source"] == "env":

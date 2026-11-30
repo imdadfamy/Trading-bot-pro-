@@ -804,6 +804,114 @@ class RealGridTests(unittest.TestCase):
         self.assertTrue(status["enabled"])
 
 
+class DirectionMarkTests(unittest.TestCase):
+    """What each answer of the director was worth: the price it was given at, then 5, 15 and 60 minutes later. Measure only."""
+
+    def setUp(self):
+        from trading_pro.market import Candle
+        self.Candle = Candle
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.clock = {"now": at(2, 3, 0, 20)}
+        self.slow = base.rising("XAUUSD", end=at(2, 3, 0), n=120)
+        self.store, self.pilot, _ = base.build(self.folder.name, {"XAUUSD": self.slow}, base.FakeProvider(), calendar=lambda: Calm(),
+                                               clock=lambda: self.clock["now"])
+        self.pilot.executor = FakeBroker(self.store)
+        self.gap = set()                                   # one-minute bars that never arrive (closed market, hole in the data)
+        self.price = lambda minute: 2000.0 + 0.1 * minute  # mid price at each minute of the day, minutes since 03:00 Paris-less test clock
+        self.pilot.fetch = self.fetch
+        autopilot.set_config(self.store, {"model_variants": ["forced"], "grid": {"enabled": False, "simulate": False, "fixed_lot": 0.1}}, author="t")
+        self.engine = self.pilot.grid_engine()
+
+    def bar(self, closed):
+        minutes = int((closed - at(2, 3, 0)).total_seconds() // 60)
+        mid = self.price(minutes)
+        return self.Candle("XAUUSD", closed - timedelta(minutes=1), closed, mid, mid, mid, mid, mid - 0.1, mid + 0.1, "T")
+
+    def fetch(self, symbol, timeframe, count):
+        if timeframe != "M1":
+            return self.slow[-count:], {}
+        now = self.clock["now"]
+        out, t = [], at(2, 3, 0) - timedelta(minutes=30)
+        while t <= now:
+            if t not in self.gap:
+                out.append(self.bar(t))
+            t += timedelta(minutes=1)
+        return out[-count:], {}
+
+    def ask(self):
+        config = autopilot.get_config(self.store)
+        from trading_pro.autopilot_grid import grid_config
+        return self.engine._ask_director("XAUUSD", config, grid_config(config), self.clock["now"])
+
+    def test_an_answer_is_noted_with_the_price_it_was_given_at_and_the_later_prices_are_filled_in(self):
+        entry = self.ask()
+        self.assertEqual(entry["action"], "BUY")
+        mark = self.store.direction_marks("XAUUSD")[0]
+        self.assertEqual((mark["action"], mark["done"]), ("BUY", 0))
+        self.assertEqual(json.loads(mark["votes"]), entry["votes"])
+        self.assertEqual(mark["entry_bar"], at(2, 3, 0).isoformat())                 # the last closed one-minute bar
+        self.assertAlmostEqual(mark["entry_mid"], 2000.0)
+        self.assertAlmostEqual(mark["entry_spread"], 0.2)
+        self.assertEqual(self.engine.resolve_marks(["XAUUSD"]), 0)                    # nothing is due yet
+        for minutes, field in ((5, "mid5"), (15, "mid15"), (60, "mid60")):
+            self.clock["now"] = at(2, 3, 0) + timedelta(minutes=minutes, seconds=20)
+            self.engine._last_mark_pass.clear()
+            self.engine.resolve_marks(["XAUUSD"])
+            self.assertAlmostEqual(self.store.direction_marks("XAUUSD")[0][field], 2000.0 + 0.1 * minutes)   # the bar closing that long after
+        self.assertEqual(self.store.direction_marks("XAUUSD")[0]["done"], 1)
+        self.assertEqual(self.store.pending_direction_marks("XAUUSD"), [])
+
+    def test_a_missing_bar_leaves_the_price_empty_and_the_mark_is_closed_after_70_minutes(self):
+        self.ask()
+        self.gap = {at(2, 3, 15) + timedelta(minutes=k) for k in range(0, 4)}          # no bar from 15 to 18 minutes after
+        self.clock["now"] = at(2, 3, 0) + timedelta(minutes=61)
+        self.engine.resolve_marks(["XAUUSD"])
+        mark = self.store.direction_marks("XAUUSD")[0]
+        self.assertIsNone(mark["mid15"])
+        self.assertAlmostEqual(mark["mid5"], 2000.5)
+        self.assertEqual(mark["done"], 0)                                              # still waiting: the bar could come late
+        self.clock["now"] = at(2, 3, 0) + timedelta(minutes=71)
+        self.engine._last_mark_pass.clear()
+        self.engine.resolve_marks(["XAUUSD"])
+        mark = self.store.direction_marks("XAUUSD")[0]
+        self.assertEqual((mark["done"], mark["mid15"]), (1, None))
+
+    def test_nothing_is_noted_without_a_recent_price_and_a_failed_analysis_is_not_a_mark(self):
+        self.pilot.fetch = lambda symbol, timeframe, count: ([self.bar(at(2, 2, 0))], {}) if timeframe == "M1" else (self.slow[-count:], {})
+        self.ask()
+        self.assertEqual(self.store.direction_marks("XAUUSD"), [])                     # the last bar is an hour old: the market is closed
+        self.pilot.fetch = self.fetch
+        self.clock["now"] += timedelta(minutes=5)
+        self.pilot.model_setup = None                                                  # no analysis can be made
+        self.ask()
+        self.assertEqual(self.store.direction_marks("XAUUSD"), [])
+
+    def test_the_summary_gives_the_move_in_the_direction_answered_for_each_horizon(self):
+        for minute, action, rising in ((0, "BUY", True), (1, "SELL", True), (2, "WAIT", True)):
+            self.store.record_direction_mark(mark_id=f"m{minute}", symbol="XAUUSD", at=at(2, 3, minute).isoformat(), action=action, votes={},
+                                             entry_bar=at(2, 3, minute).isoformat(), entry_mid=2000.0, entry_spread=0.2)
+            self.store.update_direction_mark(f"m{minute}", mid5=2001.0, mid15=1999.0, done=1)
+        from trading_pro.autopilot_grid import direction_summary
+        summary = direction_summary(self.store, "XAUUSD")
+        self.assertEqual(summary["BUY"]["horizons"]["5"], {"n": 1, "mean_move": 1.0, "right": 1.0})
+        self.assertEqual(summary["BUY"]["horizons"]["15"], {"n": 1, "mean_move": -1.0, "right": 0.0})
+        self.assertEqual(summary["SELL"]["horizons"]["5"], {"n": 1, "mean_move": -1.0, "right": 0.0})   # a SELL gains when the price falls
+        self.assertEqual(summary["SELL"]["horizons"]["15"]["mean_move"], 1.0)
+        self.assertEqual(summary["WAIT"]["horizons"]["5"], {"n": 1, "mean_move": 1.0, "right": None})   # no side to be right about
+        self.assertEqual(summary["BUY"]["horizons"]["60"], {"n": 0, "mean_move": None, "right": None})
+        self.assertAlmostEqual(summary["BUY"]["mean_spread"], 0.2)
+
+    def test_the_grid_pass_fills_the_marks_and_the_status_shows_the_summary(self):
+        autopilot.set_config(self.store, {"grid": {"symbols": ["XAUUSD"]}}, author="t")
+        self.ask()
+        self.clock["now"] = at(2, 3, 0) + timedelta(minutes=6)
+        self.engine.tick()                                                              # the normal pass resolves what is due
+        self.assertAlmostEqual(self.store.direction_marks("XAUUSD")[0]["mid5"], 2000.5)
+        status = grid_status(self.store, autopilot.get_config(self.store))
+        self.assertEqual(status["direction"]["XAUUSD"]["BUY"]["n"], 1)
+
+
 class StatsAndViewTests(unittest.TestCase):
     def test_cycles_are_summarised_per_version_and_shown_in_the_report_and_the_positions_view(self):
         from trading_pro import autopilot_stats, weekly_report

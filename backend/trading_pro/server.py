@@ -59,7 +59,7 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                             "/labels.json": ("labels.json", "application/json; charset=utf-8")}
             if path in static_files:
                 return self._static(*static_files[path])
-            if path in {"/settings", "/audit", "/audit/integrity", "/export/signals.csv", "/orders/intents", "/accounts"} and not self._authorized():
+            if path in {"/settings", "/audit", "/audit/integrity", "/export/signals.csv", "/orders/intents", "/accounts", "/accounts/systems"} and not self._authorized():
                 return self._json(403, {"error": "Operator authentication required"})
             if path == "/export/signals.csv":
                 from .exports import signals_csv
@@ -72,6 +72,11 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                 return self._download(text.encode("utf-8"), f"rapport-{days}-jours.md", "text/markdown; charset=utf-8")
             if path == "/accounts":
                 return self._json(200, service.accounts.list())
+            if path == "/accounts/systems":
+                try:
+                    return self._json(200, {"systems": service.accounts.systems((parse_qs(urlsplit(self.path).query).get("id") or [""])[0])})
+                except (ValueError, KeyError) as exc:
+                    return self._json(400, {"error": str(exc)})
             if path == "/audit":
                 return self._json(200, service.store.journal.events(100))
             if path == "/audit/integrity":
@@ -126,14 +131,24 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                     return self._json(409, {"error": str(exc)})
                 except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
                     return self._json(400, {"error": str(exc)})
-            if urlsplit(self.path).path in ("/accounts", "/accounts/test", "/accounts/update", "/accounts/recheck", "/accounts/delete"):
+            if urlsplit(self.path).path in ("/accounts", "/accounts/test", "/accounts/update", "/accounts/recheck", "/accounts/delete",
+                                            "/accounts/systems"):
                 route, author = urlsplit(self.path).path, self.headers.get("X-Operator-Name", "local-operator")
                 try:
                     size = int(self.headers.get("Content-Length", "0"))
-                    if size <= 0 or size > 4096:
+                    if size <= 0 or size > (16384 if route == "/accounts/systems" else 4096):
                         return self._json(413, {"error": "Invalid request size"})
                     body = json.loads(self.rfile.read(size))
                     accounts = service.accounts
+                    if route == "/accounts/systems":
+                        from . import autopilot
+                        patch = body.get("patch") if isinstance(body.get("patch"), dict) else {}
+                        solo_on = isinstance(patch.get("solo"), dict) and patch["solo"].get("enabled") is True
+                        grid_on = isinstance(patch.get("grid"), dict) and patch["grid"].get("enabled") is True
+                        phrase = autopilot.DEMO_AUTO_PHRASE if solo_on else autopilot.GRID_PHRASE
+                        if (solo_on or grid_on) and body.get("confirm") != phrase:
+                            return self._json(409, {"error": f"Confirmation phrase missing or wrong. Type exactly: {phrase}"})
+                        return self._json(200, {"systems": accounts.set_systems(str(body.get("id", "")), body.get("patch") or {}, author)})
                     if route == "/accounts":
                         return self._json(201, {"account": accounts.create(body, author)})
                     if route == "/accounts/test":
@@ -267,6 +282,7 @@ def main():
             from .accounts import AccountService
             folder = Path(args.database).resolve().parent
             service.accounts = AccountService(service.store, folder / "vault", folder / "terminals", lock=pilot._lock)
+            pilot.accounts = service.accounts  # the other connected DEMO accounts run their own switched-on systems through the pilot's loop
             try:
                 login, server, _ = autopilot_runtime.credentials_from_env()
                 service.accounts.ensure_primary(login=login, server=server, terminal_path=service.accounts.primary_terminal)

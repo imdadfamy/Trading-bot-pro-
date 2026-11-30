@@ -657,17 +657,152 @@ function reportPage(data) {
   append(detail,info(data.reading_guide));
   const text=node("pre","report-text",data.markdown);append(detail,text);append(content,detail);
 }
+// The single orders of one account: switch them on for THIS account, choose the instruments and the lot or risk of each.
+function accountSoloBlock(a, sys, knownSymbols, post, noteEl, reload) {
+  const solo = sys.solo || {};
+  const on = !!solo.enabled;
+  const box = node("div", "form");
+  append(box, node("div", "label", "Ordres simples sur ce compte"),
+    node("small", "", "Une seule position à la fois par instrument, avec son stop et son objectif chez le courtier, quand la méthode choisie (le directeur forcé, en général) donne un achat ou une vente. Les ordres simples et la grille de ce compte sont deux systèmes à part : active-les l'un après l'autre. Compte démo uniquement."));
+  const strip = node("div", "pilot-strip");
+  append(strip, node("span", `chip ${on ? "buy" : ""}`, on ? "ORDRES SIMPLES ACTIFS SUR CE COMPTE" : "ORDRES SIMPLES ARRÊTÉS SUR CE COMPTE"));
+  append(box, strip);
+  const open = ((sys.solo_status || {}).open || []).map(o => `${o.symbol} : ${o.side === "BUY" ? "achat" : "vente"} de ${o.volume} lot`);
+  append(box, node("div", "form-note", open.length ? "Positions ouvertes : " + open.join(" · ") : "Aucune position ouverte."));
+  const pick = node("div", "pick");const picked = new Set(solo.traded_symbols || []);
+  const checks = knownSymbols.map(name => {const l = node("label", "check");const c = node("input");c.type = "checkbox";c.checked = picked.has(name);c.dataset.symbol = name;append(l, c, node("span", "", name));append(pick, l);return c;});
+  append(box, node("div", "label", "Instruments des ordres simples de ce compte"), pick);
+  const [armsLabel, arms] = formLabel("Méthode qui passe les ordres (ex. forced:director)", "text", (solo.execution_arms || []).join(", "));
+  const policy = node("select");[["ignore", "Signal inverse : l'ignorer (la position garde son stop et son objectif)"], ["close_if_profit", "Signal inverse : fermer la position si elle est en gain"], ["close", "Signal inverse : fermer la position"]].forEach(([v, t]) => {const o = node("option", "", t);o.value = v;append(policy, o);});
+  policy.value = solo.opposite_signal_policy || "ignore";
+  const policyLabel = node("label", "", "Quand la méthode annonce le sens contraire");append(policyLabel, policy);
+  append(box, armsLabel, policyLabel);
+  append(box, node("div", "label", "Risque ou lot par instrument"), node("small", "", "Une case vide veut dire : le réglage général de l'application. Un lot fixe l'emporte sur le risque."));
+  const grid = node("div", "inst-grid");["Instrument", "Risque % du capital", "Lot fixe"].forEach(h => append(grid, node("div", "inst-head", h)));
+  const rows = knownSymbols.map(name => {const sp = (solo.instrument_risk || {})[name] || {};
+    const risk = node("input");risk.type = "number";risk.step = "any";risk.placeholder = "—";risk.value = sp.risk_per_trade == null ? "" : Number((sp.risk_per_trade * 100).toFixed(4));
+    const lot = node("input");lot.type = "number";lot.step = "any";lot.placeholder = "—";lot.value = sp.fixed_lot == null ? "" : sp.fixed_lot;
+    append(grid, node("div", "inst-name", name), risk, lot);return {name, risk, lot};});
+  const scroll = node("div", "inst-scroll");append(scroll, grid);append(box, scroll);
+  const collect = enabled => {
+    const instrument_risk = {};
+    rows.forEach(r => {const own = {};if (r.risk.value.trim() !== "")own.risk_per_trade = Number(r.risk.value) / 100;if (r.lot.value.trim() !== "")own.fixed_lot = Number(r.lot.value);if (Object.keys(own).length)instrument_risk[r.name] = own;});
+    return {solo: {enabled}, traded_symbols: checks.filter(c => c.checked).map(c => c.dataset.symbol), execution_arms: arms.value.split(",").map(x => x.trim()).filter(Boolean), opposite_signal_policy: policy.value, instrument_risk};
+  };
+  const actions = node("div", "pilot-actions");
+  const save = node("button", "", "Enregistrer les réglages des ordres simples");save.type = "button";
+  save.addEventListener("click", async () => {save.disabled = true;
+    try {await post("/accounts/systems", {id: a.id, patch: collect(on)});noteEl.textContent = "Réglages des ordres simples enregistrés.";await reload();}
+    catch (error) {noteEl.textContent = friendly(error);}save.disabled = false;});
+  const toggle = node("button", on ? "danger" : "", on ? "Arrêter les ordres simples de ce compte" : "Activer les ordres simples sur ce compte");toggle.type = "button";
+  toggle.addEventListener("click", async () => {
+    const patch = collect(!on);let confirmText = "";
+    if (!on) {
+      if (!patch.traded_symbols.length) {noteEl.textContent = "Coche au moins un instrument pour les ordres simples de ce compte.";return;}
+      confirmText = typeof prompt === "function" ? (prompt(`Activer les ordres simples RÉELS sur le compte démo « ${a.label} » (${a.login}) : ${patch.traded_symbols.join(", ")}, méthode ${patch.execution_arms.join(", ")}.\n\nPour confirmer, écris exactement : ACTIVER LES ORDRES AUTOMATIQUES DEMO`) || "") : "";
+      if (!confirmText)return;
+    }
+    toggle.disabled = true;
+    try {await post("/accounts/systems", {id: a.id, patch, confirm: confirmText});noteEl.textContent = !on ? "Ordres simples activés sur ce compte." : "Ordres simples arrêtés sur ce compte.";await reload();}
+    catch (error) {noteEl.textContent = friendly(error);}toggle.disabled = false;});
+  append(actions, toggle, save);append(box, actions);
+  return box;
+}
+// The systems of one connected account: switch the grid on for THIS account and set its own parameters (the analysis is common to all accounts).
+function accountSystemsPanel(a, headers, noteEl, knownSymbols) {
+  const box = node("div", "symbol-checks basket-box");
+  append(box, node("div", "label", "Systèmes de ce compte"),
+    node("small", "", "L'analyse (le directeur) est commune à tous les comptes. Ici, tu choisis ce que CE compte en fait : quel système tourne dessus, avec quels réglages. Un système coché sur un autre compte ne prend aucune position ici. Les ordres partent sur ce compte démo uniquement."));
+  const body = node("div", "form");append(box, body);
+  const pctNow = v => v == null ? "" : Number((v * 100).toFixed(4));
+  const post = (path, payload) => get(path, {method: "POST", headers: headers(), body: JSON.stringify(payload)});
+  async function load() {
+    body.replaceChildren();
+    let sys;
+    try { sys = (await get(`/accounts/systems?id=${encodeURIComponent(a.id)}`, {headers: {"X-Operator-Key": headers()["X-Operator-Key"]}})).systems; }
+    catch (error) { append(body, node("div", "form-note", friendly(error))); return; }
+    const g = sys.grid || {};
+    const on = !!g.enabled;
+    const strip = node("div", "pilot-strip");
+    append(strip, node("span", `chip ${on ? "buy" : ""}`, on ? "GRILLE ACTIVE SUR CE COMPTE" : "GRILLE ARRÊTÉE SUR CE COMPTE"),
+      node("span", "sub", `· ${sys.runs ? "compte actif" : "compte NON actif : coche « Actif » ci-dessus pour qu'il prenne des positions"}`));
+    append(body, strip);
+    const st = sys.grid_status || {};
+    const lines = [];
+    Object.entries(st.real || {}).forEach(([symbol, c]) => lines.push(`${symbol} : cycle ouvert, ${c.side === "BUY" ? "achats" : "ventes"}, ${c.sent} position${c.sent > 1 ? "s" : ""}, lot ${c.lot}`));
+    Object.entries(st.day || {}).forEach(([symbol, d]) => lines.push(`${symbol}, ${d.date} : ${signed(d.realised)} $ sur ${d.cycles} cycle${d.cycles > 1 ? "s" : ""}${d.done ? ` · arrêtée pour la journée (${d.done})` : ""}`));
+    (st.needs_lot || []).forEach(symbol => lines.push(`${symbol} : aucun cycle tant qu'il n'a pas de « Lot fixe » (colonne ci-dessous)`));
+    append(body, node("div", "form-note", lines.length ? lines.join("  ·  ") : on ? "Aucun cycle ouvert pour le moment : le prochain démarre dans la fenêtre horaire, après l'analyse du directeur." : "Aucun cycle. Règle les paramètres ci-dessous puis active la grille."));
+    const pick = node("div", "pick");const picked = new Set(g.symbols || []);
+    const checks = knownSymbols.map(name => {const l = node("label", "check");const c = node("input");c.type = "checkbox";c.checked = picked.has(name);c.dataset.symbol = name;append(l, c, node("span", "", name));append(pick, l);return c;});
+    append(body, node("div", "label", "Instruments de la grille de ce compte"), pick);
+    const openSelect = node("select");[["all", "Les positions du cycle s'ouvrent toutes ensemble"], ["progressive", "Une position de plus à chaque pas (grille classique)"]].forEach(([v, t]) => {const o = node("option", "", t);o.value = v;append(openSelect, o);});
+    openSelect.value = g.open_mode === "progressive" ? "progressive" : "all";
+    const openLabel = node("label", "", "Ouverture des positions d'un cycle");append(openLabel, openSelect);append(body, openLabel);
+    const defs = [["positions", "Nombre de positions (2 à 10)", "number"], ["close_min_positions", "Fermer au gain quand ce nombre de positions est ouvert", "number"],
+      ["step_atr", "Pas entre les positions (× ATR)", "number"], ["min_gain_usd", "Gain minimal pour fermer un cycle ($)", "number"],
+      ["day_target_usd", "Objectif du jour ($, vide = aucun)", "number"], ["max_day_loss_pct", "Perte maximale du jour (% du capital, perte en cours comprise)", "pct"],
+      ["stop_global_pct", "Stop global d'un cycle (% du capital)", "pct"], ["window_start", "Début de fenêtre (heure de Paris)", "text"], ["window_end", "Fin de fenêtre", "text"], ["hard_close", "Fermeture forcée d'un cycle ouvert", "text"],
+      ["fixed_lot", "Lot fixe par position pour tous les instruments (vide = utiliser la colonne par instrument ci-dessous)", "number"]];
+    const fields = {};const form = node("div", "form-group");
+    defs.forEach(([key, label, kind]) => {const current = kind === "pct" ? pctNow(g[key]) : g[key];
+      const [lab, input] = formLabel(label, kind === "text" ? "text" : "number", current == null ? "" : current);if (kind !== "text")input.step = "any";fields[key] = {input, kind};append(form, lab);});
+    append(body, form);
+    append(body, node("div", "label", "Lot fixe et fenêtre propres à un instrument"),
+      node("small", "", "Une grille réelle exige un lot fixe (ici ou dans la case générale ci-dessus). Pour un indice synthétique qui ne ferme jamais : 24 h sur 24, 7 jours sur 7."));
+    const grid = node("div", "inst-grid");["Instrument", "Lot fixe", "7 jours sur 7"].forEach(h => append(grid, node("div", "inst-head", h)));
+    const rows = knownSymbols.map(name => {const sp = (g.per_symbol || {})[name] || {};
+      const lot = node("input");lot.type = "number";lot.step = "any";lot.placeholder = "—";lot.value = sp.fixed_lot == null ? "" : sp.fixed_lot;
+      const all = node("input");all.type = "checkbox";all.checked = !!sp.all_days;append(grid, node("div", "inst-name", name), lot, all);return {name, lot, all, spec: sp};});
+    const scroll = node("div", "inst-scroll");append(scroll, grid);append(body, scroll);
+    const actions = node("div", "pilot-actions");
+    const collect = (enabled) => {
+      const patch = {enabled, symbols: checks.filter(c => c.checked).map(c => c.dataset.symbol), open_mode: openSelect.value};
+      const nullable = ["day_target_usd", "fixed_lot"];
+      for (const [key, f] of Object.entries(fields)) {const raw = f.input.value.trim();
+        if (f.kind === "text")patch[key] = raw;
+        else if (raw === "") {if (nullable.includes(key))patch[key] = null;}
+        else patch[key] = f.kind === "pct" ? Number(raw) / 100 : Number(raw);}
+      patch.per_symbol = {};
+      rows.forEach(r => {const own = {...r.spec};if (r.lot.value.trim() !== "")own.fixed_lot = Number(r.lot.value);else delete own.fixed_lot;
+        if (r.all.checked) {own.all_days = true;own.window_start = own.window_start || "00:00";own.window_end = own.window_end || "23:59";own.hard_close = own.hard_close || "23:59";} else delete own.all_days;
+        if (Object.keys(own).length)patch.per_symbol[r.name] = own;});
+      return patch;
+    };
+    const save = node("button", "", "Enregistrer les réglages de ce compte");save.type = "button";
+    save.addEventListener("click", async () => {save.disabled = true;
+      try {await post("/accounts/systems", {id: a.id, patch: {grid: collect(on)}});noteEl.textContent = "Réglages du compte enregistrés.";await load();}
+      catch (error) {noteEl.textContent = friendly(error);}save.disabled = false;});
+    const toggle = node("button", on ? "danger" : "", on ? "Arrêter la grille de ce compte (le cycle en cours se termine seul)" : "Activer la grille sur ce compte");toggle.type = "button";
+    toggle.addEventListener("click", async () => {
+      const patch = collect(!on);
+      let confirmText = "";
+      if (!on) {
+        if (!patch.symbols.length) {noteEl.textContent = "Coche au moins un instrument pour la grille de ce compte.";return;}
+        confirmText = typeof prompt === "function" ? (prompt(`Activer la grille RÉELLE sur le compte démo « ${a.label} » (${a.login}) : ${patch.symbols.join(", ")}, jusqu'à ${patch.positions} positions par cycle, perte du jour jusqu'à ${Math.round((patch.max_day_loss_pct ?? 0.05) * 100)} % du capital.\n\nPour confirmer, écris exactement : ACTIVER LA GRILLE DEMO`) || "") : "";
+        if (!confirmText)return;
+      }
+      toggle.disabled = true;
+      try {await post("/accounts/systems", {id: a.id, patch: {grid: patch}, confirm: confirmText});noteEl.textContent = !on ? "Grille activée sur ce compte." : "Grille arrêtée sur ce compte.";await load();}
+      catch (error) {noteEl.textContent = friendly(error);}toggle.disabled = false;});
+    append(actions, toggle, save);append(body, actions);
+    append(body, accountSoloBlock(a, sys, knownSymbols, post, noteEl, load));
+  }
+  load();
+  return box;
+}
 function accountsPage() {
   const kindLabel={demo:"DÉMO",real:"RÉEL"};
-  append(content,info("Un compte connecté est vérifié auprès de MetaTrader : si tu annonces « réel » et que le compte est une démo (ou l'inverse), il est refusé. Les ordres sur les comptes ajoutés ici arrivent à l'étape suivante : pour l'instant, seul le compte principal passe des ordres."));
+  append(content,info("Un compte connecté est vérifié auprès de MetaTrader : si tu annonces « réel » et que le compte est une démo (ou l'inverse), il est refusé. Sur chaque compte démo ajouté ici (case « Actif » cochée), tu peux activer la grille et régler ses paramètres à part des autres comptes ; l'analyse reste commune. Les comptes réels se connectent pour être observés : les ordres sur un compte réel ne sont pas encore autorisés."));
   const top=card("Mes comptes MetaTrader");
   const [keyLabel,keyInput]=formLabel("Clé opérateur (affichée dans la fenêtre noire)","password","");keyInput.autocomplete="off";
   const load=node("button","","Afficher mes comptes");load.type="button";const note=node("div","form-note");const list=node("div","accounts-list");
   append(top,keyLabel,load,note,list);append(content,top);
   const headers=()=>({"X-Operator-Key":keyInput.value,"X-Operator-Name":"preview-local","Content-Type":"application/json"});
   const post=(path,body)=>get(path,{method:"POST",headers:headers(),body:JSON.stringify(body)});
-  let terminals=[];
+  let terminals=[];let known=[];
   async function refresh(){
+    try{known=(await get("/autopilot")).known_symbols||[];}catch(error){known=[];}
     note.textContent="";
     try{
       const data=await get("/accounts",{headers:{"X-Operator-Key":keyInput.value}});terminals=data.terminals||[];list.replaceChildren();
@@ -690,7 +825,7 @@ function accountsPage() {
             try{await post("/accounts/delete",{id:a.id});refresh();}catch(error){note.textContent=friendly(error);}});
           append(actions,again,remove);
         }
-        append(item,actions);append(list,item);
+        append(item,actions);if(!a.primary&&a.kind==="demo"&&a.access==="trading")append(item,accountSystemsPanel(a,headers,note,known));append(list,item);
       });
     }catch(error){note.textContent=friendly(error);}
   }

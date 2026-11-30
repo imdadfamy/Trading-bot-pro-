@@ -85,6 +85,10 @@ class ResearchStore:
             CREATE TABLE IF NOT EXISTS direction_scores (
               decision_id TEXT PRIMARY KEY, resolved_at TEXT NOT NULL, horizon_bars INTEGER NOT NULL,
               score REAL NOT NULL, FOREIGN KEY(decision_id) REFERENCES decisions(decision_id));
+            CREATE TABLE IF NOT EXISTS direction_marks (
+              mark_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, at TEXT NOT NULL, action TEXT NOT NULL, votes TEXT NOT NULL DEFAULT '{}',
+              entry_bar TEXT NOT NULL, entry_mid REAL NOT NULL, entry_spread REAL NOT NULL,
+              mid5 REAL, mid15 REAL, mid60 REAL, done INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS accounts (
               account_id TEXT PRIMARY KEY, label TEXT NOT NULL, kind TEXT NOT NULL, login INTEGER NOT NULL, server TEXT NOT NULL,
               access TEXT NOT NULL DEFAULT 'trading', terminal_path TEXT NOT NULL DEFAULT '', secret_source TEXT NOT NULL DEFAULT 'vault',
@@ -108,6 +112,9 @@ class ResearchStore:
             """)
             if "basket_id" not in [r[1] for r in db.execute("PRAGMA table_info(auto_orders)")]:
                 db.execute("ALTER TABLE auto_orders ADD COLUMN basket_id TEXT")  # additive: older rows keep NULL
+            for table in ("auto_orders", "grid_cycles"):  # which account an order or a cycle belongs to; every older row is the main account's
+                if "account_id" not in [r[1] for r in db.execute(f"PRAGMA table_info({table})")]:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN account_id TEXT NOT NULL DEFAULT 'principal'")
 
     def _insert(self, table: str, values: tuple):
         # table is selected only by internal code, never from user input.
@@ -253,30 +260,62 @@ class ResearchStore:
 
     def record_order(self, *, decision_id, symbol, arm, side, state, opened_at, volume=None, ticket=None,
                      position_ticket=None, entry=None, stop_loss=None, take_profit=None, max_age_seconds=None,
-                     detail=None, keep_existing=False, basket_id=None) -> None:
+                     detail=None, keep_existing=False, basket_id=None, account_id="principal") -> None:
         verb = "INSERT OR IGNORE" if keep_existing else "INSERT OR REPLACE"  # a refusal never overwrites a real order row
         with self.journal.connect() as db:
             db.execute(f"{verb} INTO auto_orders(decision_id,symbol,arm,side,volume,ticket,position_ticket,entry,"
-                       "stop_loss,take_profit,opened_at,max_age_seconds,state,detail,basket_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       "stop_loss,take_profit,opened_at,max_age_seconds,state,detail,basket_id,account_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (decision_id, symbol, arm, side, volume, ticket, position_ticket, entry, stop_loss, take_profit,
-                        opened_at.isoformat(), max_age_seconds, state, json.dumps(detail or {}, default=str), basket_id))
+                        opened_at.isoformat(), max_age_seconds, state, json.dumps(detail or {}, default=str), basket_id, account_id))
 
     def record_grid_cycle(self, *, cycle_id, kind, variant, symbol, started_at, ended_at, side, positions, step, lot, equity0,
-                          pnl, reason, detail=None) -> None:
+                          pnl, reason, detail=None, account_id="principal") -> None:
         """One finished grid cycle, real (kind 'real') or simulated (kind 'sim', one variant per simulated grid)."""
         with self.journal.connect() as db:
-            db.execute("INSERT OR REPLACE INTO grid_cycles VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT OR REPLACE INTO grid_cycles(cycle_id,kind,variant,symbol,started_at,ended_at,side,positions,step,lot,equity0,"
+                       "pnl,reason,detail,account_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (cycle_id, kind, variant, symbol, started_at, ended_at, side, positions, step, lot, equity0, round(pnl, 4),
-                        reason, json.dumps(detail or {}, default=str)))
+                        reason, json.dumps(detail or {}, default=str), account_id))
 
-    def grid_cycles(self, *, since: str | None = None, until: str | None = None, kind: str | None = None) -> list[dict]:
+    def grid_cycles(self, *, since: str | None = None, until: str | None = None, kind: str | None = None,
+                    account_id: str | None = "principal") -> list[dict]:
+        """The cycles of ONE account (the main one unless said otherwise); ``account_id=None`` gives every account's."""
         query, args = "SELECT * FROM grid_cycles WHERE 1=1", []
-        for clause, value in (("ended_at>=?", since), ("ended_at<?", until), ("kind=?", kind)):
+        for clause, value in (("ended_at>=?", since), ("ended_at<?", until), ("kind=?", kind), ("account_id=?", account_id)):
             if value:
                 query += " AND " + clause
                 args.append(value)
         with self.journal.connect() as db:
             return [dict(r) for r in db.execute(query + " ORDER BY ended_at", args)]
+
+    def record_direction_mark(self, *, mark_id, symbol, at, action, votes, entry_bar, entry_mid, entry_spread) -> None:
+        """One answer of the grid's director (BUY, SELL or WAIT) with the price it was given at: the prices 5, 15 and 60 minutes later are
+        filled in afterwards. No order is involved: this only measures how much the director's direction is worth on each instrument."""
+        with self.journal.connect() as db:
+            db.execute("INSERT OR IGNORE INTO direction_marks(mark_id,symbol,at,action,votes,entry_bar,entry_mid,entry_spread) "
+                       "VALUES(?,?,?,?,?,?,?,?)", (mark_id, symbol, at, action, json.dumps(votes or {}, default=str), entry_bar,
+                                                   entry_mid, entry_spread))
+
+    def pending_direction_marks(self, symbol: str) -> list[dict]:
+        with self.journal.connect() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM direction_marks WHERE symbol=? AND done=0 ORDER BY at", (symbol,))]
+
+    def update_direction_mark(self, mark_id: str, **fields) -> None:
+        allowed = {"mid5", "mid15", "mid60", "done"}
+        if not fields or set(fields) - allowed:
+            raise ValueError("update_direction_mark takes mid5, mid15, mid60 and done")
+        sets = ",".join(f"{k}=?" for k in fields)
+        with self.journal.connect() as db:
+            db.execute(f"UPDATE direction_marks SET {sets} WHERE mark_id=?", (*fields.values(), mark_id))
+
+    def direction_marks(self, symbol: str | None = None, *, since: str | None = None, limit: int = 5000) -> list[dict]:
+        query, args = "SELECT * FROM direction_marks WHERE 1=1", []
+        for clause, value in (("symbol=?", symbol), ("at>=?", since)):
+            if value:
+                query += " AND " + clause
+                args.append(value)
+        with self.journal.connect() as db:
+            return [dict(r) for r in db.execute(query + " ORDER BY at DESC LIMIT ?", (*args, limit))]
 
     def record_range_trade(self, row: dict) -> None:
         """One finished simulated range trade (the range module never sends an order)."""
@@ -322,9 +361,13 @@ class ResearchStore:
             return [r[0] or "" for r in db.execute("SELECT close_reason FROM auto_orders WHERE basket_id=? AND state='closed' "
                                                    "ORDER BY closed_at", (basket_id,)).fetchall()]
 
-    def open_orders(self) -> list[dict]:
+    def open_orders(self, account_id: str | None = "principal") -> list[dict]:
+        """The open orders of ONE account (the main one unless said otherwise); ``account_id=None`` gives every account's."""
+        query, args = "SELECT * FROM auto_orders WHERE state='open'", ()
+        if account_id is not None:
+            query, args = query + " AND account_id=?", (account_id,)
         with self.journal.connect() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM auto_orders WHERE state='open' ORDER BY opened_at")]
+            return [dict(r) for r in db.execute(query + " ORDER BY opened_at", args)]
 
     def close_order(self, decision_id: str, *, state: str, profit, reason: str, now) -> None:
         with self.journal.connect() as db:

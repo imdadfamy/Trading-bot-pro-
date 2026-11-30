@@ -23,6 +23,7 @@ from .prompts import build_inputs
 
 ASSUMED_EQUITY = 10000.0  # the simulation's capital when the account has never been read
 MEMBER_MAX_AGE_SECONDS = 36 * 3600
+MARK_HORIZONS = (5, 15, 60)  # minutes after a director answer at which the price is noted (direction_marks)
 QUOTE_RETRIES = 4  # a synthetic index ticks every second: "the quote moved" before sending is retried with a fresh quote
 
 
@@ -40,6 +41,7 @@ class GridEngine:
         self.pilot = pilot
         self.store = pilot.store
         self._last_sim: dict[str, datetime] = {}
+        self._last_mark_pass: dict[str, datetime] = {}
         # The pilot loop and its fast lane both follow the open real cycles: one at a time, so a cycle is never closed twice.
         self._lock = threading.RLock()
 
@@ -66,6 +68,10 @@ class GridEngine:
                 self._symbol(symbol, config, grid)
             except Exception as exc:  # noqa: BLE001 - the grid must never stop the pilot
                 self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
+        try:
+            self.resolve_marks(grid["symbols"])
+        except Exception as exc:  # noqa: BLE001 - a measure never stops the pilot either
+            self._log("autopilot.error", "grid:marks", {"error": type(exc).__name__, "message": str(exc)[:200]})
 
     def _symbol(self, symbol, config, grid) -> None:
         grid = G.for_symbol(grid, symbol)  # this instrument's own lot, step and window, when it has them
@@ -150,7 +156,65 @@ class GridEngine:
                  "votes": (result or {}).get("votes", {}), "reason": (result or {}).get("reason", "analysis unavailable")}
         self._put(f"grid:direction:{symbol}", entry)
         self._log("autopilot.grid_analysis", symbol, {"action": entry["action"], "votes": entry["votes"], "reason": entry["reason"][:160]})
+        if result:
+            self._mark(symbol, entry, now)
         return entry
+
+    # ------------------------------------------------------------ what each answer of the director was worth (measure only)
+    def _mark(self, symbol, entry, now) -> None:
+        """Note the price at which the director answered; the prices 5, 15 and 60 minutes later come with ``resolve_marks``."""
+        try:
+            with self.pilot._lock:
+                candles, _ = self.pilot.fetch(symbol, "M1", 5)
+            seen = [c for c in candles if c.closed_at <= now]
+            if not seen:
+                return
+            last = max(seen, key=lambda c: c.closed_at)
+            if now - last.closed_at > timedelta(minutes=3):
+                return  # the market is closed or the data is stale: there is no price to measure from
+            mark_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"direction-mark|{symbol}|{entry['at']}"))
+            self.store.record_direction_mark(mark_id=mark_id, symbol=symbol, at=entry["at"], action=entry["action"], votes=entry["votes"],
+                                             entry_bar=last.closed_at.isoformat(), entry_mid=(last.bid + last.ask) / 2,
+                                             entry_spread=max(last.ask - last.bid, 0.0))
+        except Exception as exc:  # noqa: BLE001 - never in the way of the analysis
+            self._log("autopilot.error", f"grid:{symbol}", {"error": type(exc).__name__, "message": str(exc)[:200]})
+
+    def resolve_marks(self, symbols) -> int:
+        """Fill in the prices 5, 15 and 60 minutes after each answer (the one-minute bar that closes that long after the bar the answer was
+        given at). A mark is done when all three are known, or 70 minutes after its bar whatever is missing (market closed, gap)."""
+        now = self.pilot.clock()
+        filled = 0
+        for symbol in symbols:
+            pending = self.store.pending_direction_marks(symbol)
+            if not pending:
+                continue
+            last = self._last_mark_pass.get(symbol)
+            if last is not None and (now - last).total_seconds() < 20:
+                continue
+            self._last_mark_pass[symbol] = now
+            with self.pilot._lock:
+                candles, _ = self.pilot.fetch(symbol, "M1", 120)
+            by_close = {c.closed_at: c for c in candles}
+            ordered = sorted(candles, key=lambda c: c.closed_at)
+            for mark in pending:
+                entry_bar = _parse(mark["entry_bar"])
+                updates = {}
+                for horizon in MARK_HORIZONS:
+                    if mark[f"mid{horizon}"] is not None:
+                        continue
+                    target = entry_bar + timedelta(minutes=horizon)
+                    if now < target:
+                        continue
+                    bar = by_close.get(target) or next((c for c in ordered if target < c.closed_at <= target + timedelta(minutes=3)), None)
+                    if bar is not None:
+                        updates[f"mid{horizon}"] = (bar.bid + bar.ask) / 2
+                known = {h: updates.get(f"mid{h}", mark[f"mid{h}"]) for h in MARK_HORIZONS}
+                if all(v is not None for v in known.values()) or now >= entry_bar + timedelta(minutes=70):
+                    updates["done"] = 1
+                if updates:
+                    self.store.update_direction_mark(mark["mark_id"], **updates)
+                    filled += 1
+        return filled
 
     def _analysis(self, symbol, config, grid, now) -> dict | None:
         """The 'forced' variant of the director: the analysts must choose BUY or SELL, and two that agree decide."""
@@ -583,12 +647,39 @@ class GridEngine:
                                                           "cycles": day["cycles"]})
 
 
+def direction_summary(store, symbol: str, *, limit: int = 3000) -> dict:
+    """What the director's answers on one instrument were worth: per answer (BUY, SELL, WAIT) and per horizon, how many prices are known, the
+    mean move of the mid price in the direction answered (for WAIT: the mean move up) in price units, and the share of answers that went
+    the right way. The entry spread is given too: a direction pays it once, in and out."""
+    marks = store.direction_marks(symbol, limit=limit)
+    out: dict = {}
+    for action in ("BUY", "SELL", "WAIT"):
+        rows = [m for m in marks if m["action"] == action]
+        if not rows:
+            continue
+        item = {"n": len(rows), "mean_spread": round(sum(m["entry_spread"] for m in rows) / len(rows), 4), "horizons": {}}
+        for horizon in MARK_HORIZONS:
+            moves = []
+            for m in rows:
+                price = m[f"mid{horizon}"]
+                if price is None:
+                    continue
+                move = price - m["entry_mid"]
+                moves.append(-move if action == "SELL" else move)
+            item["horizons"][str(horizon)] = {
+                "n": len(moves), "mean_move": round(sum(moves) / len(moves), 4) if moves else None,
+                "right": round(sum(1 for v in moves if v > 0) / len(moves), 3) if moves and action != "WAIT" else None}
+        out[action] = item
+    return out
+
+
 def grid_status(store, config: dict) -> dict:
     """What the interface shows about the grid: settings that matter, the real cycle, today's record, the simulated grids."""
     grid = grid_config(config)
     out = {"enabled": grid["enabled"], "simulate": grid["simulate"], "symbols": grid["symbols"], "real": {}, "day": {}, "sim": {},
            # instruments of the grid that open no REAL cycle because they have no fixed lot (their simulations still run)
-           "needs_lot": [name for name in grid["symbols"] if not G.real_lot_ready(G.for_symbol(grid, name))]}
+           "needs_lot": [name for name in grid["symbols"] if not G.real_lot_ready(G.for_symbol(grid, name))],
+           "direction": {name: summary for name in grid["symbols"] if (summary := direction_summary(store, name))}}
     for symbol in grid["symbols"]:
         raw = store.state_get(f"grid:real:{symbol}")
         if raw:

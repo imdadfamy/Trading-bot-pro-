@@ -86,6 +86,8 @@ DEFAULT_CONFIG = {
     # The range module (gold and Wall Street 30 in the Asian session): range re-entry and continuation scalping, SIMULATED only (it never
     # sends an order), apart from every other method. See range_scalp.py.
     "range": DEFAULT_RANGE,
+    # The single orders of ANOTHER connected account (never read for the main account, which follows the mode): that account's own switch.
+    "solo": {"enabled": False},
 }
 EXIT_PREFIX = "exit:"
 INSTRUMENT_LIMITS = {"risk_per_trade": (0.0005, 0.05), "fixed_lot": (0.0001, 100000)}
@@ -231,6 +233,10 @@ def set_config(store: ResearchStore, patch: dict, *, author: str) -> dict:
             item = {**config.get("grid", DEFAULT_GRID), **item}
             if item["close_min_positions"] > item["positions"]:
                 raise ValueError("grid.close_min_positions cannot exceed grid.positions")
+        elif key == "solo":
+            if not isinstance(item, dict) or set(item) - {"enabled"} or not isinstance(item.get("enabled", False), bool):
+                raise ValueError("solo must hold enabled (true or false)")
+            item = {"enabled": bool(item.get("enabled", False))}
         elif key == "range":
             problem = range_error(item)
             if problem:
@@ -627,6 +633,10 @@ class Autopilot:
             self._model_arms(symbol, cycle_id, last, candles, config, propose, summary, scored, plan, baselines)
             if get_mode(self.store) == "demo_auto" and self.executor is not None and plan is not None:
                 self._execute_arms(symbol, cycle_id, plan, step, config, summary, now)
+            if plan is not None:
+                runtimes = self.account_runtimes()
+                if runtimes is not None:
+                    runtimes.execute_single(symbol, cycle_id, plan, step, now, summary)  # the other accounts that switched their single orders on
         self.store.state_set(f"autopilot_last_bar:{symbol}", last.closed_at.isoformat())
         self.store.journal.log("autopilot.cycle", cycle_id, summary)
         beat = self.heartbeat()
@@ -748,6 +758,15 @@ class Autopilot:
             from .autopilot_grid import GridEngine
             self._grid = GridEngine(self)
         return self._grid
+
+    def account_runtimes(self):
+        """The systems of the other connected DEMO accounts (None until the server gave the pilot its registry of accounts)."""
+        if getattr(self, "accounts", None) is None:
+            return None
+        if getattr(self, "_account_runtimes", None) is None:
+            from .account_runtime import AccountRuntimes
+            self._account_runtimes = AccountRuntimes(self, self.accounts)
+        return self._account_runtimes
 
     def range_engine(self):
         """The range module's engine (simulation only), created on first use."""
@@ -1069,6 +1088,13 @@ def status(store: ResearchStore, now: datetime | None = None) -> dict:
             "keep_awake": store.state_get("autopilot_keep_awake") == "true"}
 
 
+def ap_grid_on(account_pilot) -> bool:
+    try:
+        return bool(get_config(account_pilot.store)["grid"]["enabled"])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class AutopilotRunner:
     """Daemon thread that follows the persisted mode; safe to start once per process."""
 
@@ -1082,6 +1108,7 @@ class AutopilotRunner:
         self._thread: threading.Thread | None = None
         self._next_check: dict[str, datetime] = {}
         self._last_reconcile: datetime | None = None
+        self._last_account_reconcile: datetime | None = None
         self.fast_seconds = 2.0  # how often the open REAL grid cycles are looked at again between two passes of the loop
         self._fast_thread: threading.Thread | None = None
 
@@ -1094,6 +1121,10 @@ class AutopilotRunner:
         self._fast_thread = threading.Thread(target=self._fast_loop, name="autopilot-grid-fast", daemon=True)
         self._fast_thread.start()
 
+    def _accounts_need_awake(self) -> bool:
+        runtimes = self.autopilot.account_runtimes()
+        return runtimes is not None and any(ap.store.open_orders() or ap_grid_on(ap) for ap in runtimes.pilots())
+
     def _fast_loop(self) -> None:
         """The fast lane: an open real grid cycle is looked at every couple of seconds, whatever the loop is busy with."""
         while not self._stop.wait(self.fast_seconds):
@@ -1101,6 +1132,9 @@ class AutopilotRunner:
                 engine = self.autopilot.grid_engine()
                 if engine.has_open_real():
                     engine.follow_open()
+                runtimes = self.autopilot.account_runtimes()
+                if runtimes is not None:
+                    runtimes.follow_open()
             except Exception as exc:  # noqa: BLE001 - never let the lane die silently
                 try:
                     self.autopilot.store.journal.log("autopilot.error", "grid-fast", {"error": type(exc).__name__, "message": str(exc)[:200]})
@@ -1136,7 +1170,7 @@ class AutopilotRunner:
         store = self.autopilot.store
         now = self.autopilot.clock()
         # Windows must not fall asleep while the agents work or a position still needs following
-        needed = get_mode(store) != "off" or bool(store.open_orders()) or bool(get_config(store)["grid"]["enabled"]) or self.autopilot.range_engine().needs_awake(now)
+        needed = get_mode(store) != "off" or bool(store.open_orders()) or bool(get_config(store)["grid"]["enabled"]) or self.autopilot.range_engine().needs_awake(now) or self._accounts_need_awake()
         holding = self.keep_awake.set(needed)
         if (store.state_get("autopilot_keep_awake") == "true") != holding:
             store.state_set("autopilot_keep_awake", "true" if holding else "false")
@@ -1152,6 +1186,12 @@ class AutopilotRunner:
         except Exception as exc:  # noqa: BLE001
             store.journal.log("autopilot.error", "grid", {"error": type(exc).__name__, "message": str(exc)[:200]})
         try:
+            runtimes = self.autopilot.account_runtimes()
+            if runtimes is not None:
+                runtimes.tick()  # the other connected DEMO accounts: each runs its own switched-on systems
+        except Exception as exc:  # noqa: BLE001
+            store.journal.log("autopilot.error", "accounts", {"error": type(exc).__name__, "message": str(exc)[:200]})
+        try:
             self.autopilot.range_engine().tick()  # the range module: simulation only, no order
         except Exception as exc:  # noqa: BLE001
             store.journal.log("autopilot.error", "range", {"error": type(exc).__name__, "message": str(exc)[:200]})
@@ -1162,6 +1202,10 @@ class AutopilotRunner:
                 self.autopilot.reconcile_orders()
             except Exception as exc:  # noqa: BLE001
                 store.journal.log("autopilot.error", "reconcile", {"error": type(exc).__name__, "message": str(exc)[:200]})
+        runtimes = self.autopilot.account_runtimes()
+        if runtimes is not None and (self._last_account_reconcile is None or (now - self._last_account_reconcile).total_seconds() >= 60):
+            self._last_account_reconcile = now
+            runtimes.reconcile()
         self._daily_report(now)
         if get_mode(store) not in ("observe", "demo_auto"):
             return

@@ -215,7 +215,7 @@ class Service:
                                          "AND arm NOT LIKE 'exit:%'", (symbol,)).fetchone()[0]
                 real = [dict(r) for r in db.execute(
                     "SELECT side, volume, entry, stop_loss, take_profit, opened_at FROM auto_orders "
-                    "WHERE symbol=? AND state='open'", (symbol,))]
+                    "WHERE symbol=? AND state='open' AND account_id='principal'", (symbol,))]
                 if not is_synthetic(symbol):
                     family = "gold"
                 elif has_family_word(symbol, ("boom",)):
