@@ -809,9 +809,10 @@ function accountsPage() {
       if(!data.accounts.length)append(list,empty("Aucun compte pour le moment."));
       data.accounts.forEach(a=>{
         const item=node("div","account-card");const head=node("div","account-head");
+        const body=node("div","account-body");
         append(head,node("span",`chip ${a.kind==="real"?"sell":"buy"}`,kindLabel[a.kind]),node("strong","",a.label),node("span","sub",`${a.login} · ${a.server}${a.primary?" · compte principal":""}${a.access==="investor"?" · lecture seule":""}`));
         const check=a.last_check;
-        append(item,head,node("div","form-note",check?`${num(check.balance)} ${check.currency} de solde · ${num(check.equity)} d'équité · levier ${check.leverage ?? "?"} · trading ${check.trading_allowed?"autorisé":"non autorisé"} · « Trading algo » ${check.algo_allowed?"allumé":"éteint"} · ${check.symbols_total} instruments · vérifié ${when(check.checked_at)}`:a.primary?"Compte configuré dans .env.local, utilisé par le pilote.":"Pas encore vérifié."),
+        append(body,node("div","form-note",check?`${num(check.balance)} ${check.currency} de solde · ${num(check.equity)} d'équité · levier ${check.leverage ?? "?"} · trading ${check.trading_allowed?"autorisé":"non autorisé"} · « Trading algo » ${check.algo_allowed?"allumé":"éteint"} · ${check.symbols_total} instruments · vérifié ${when(check.checked_at)}`:a.primary?"Compte configuré dans .env.local, utilisé par le pilote.":"Pas encore vérifié."),
           node("div","form-note",`MetaTrader : ${a.terminal||"—"}${a.dedicated_terminal?" (copie dédiée)":""} · mot de passe ${a.has_password?"enregistré et chiffré":"absent"}`));
         const actions=node("div","pilot-actions");
         const [activeLabel,active]=checkLabel(a.primary?"Actif (compte principal : celui du pilote)":"Actif : prend les positions des signaux",a.active);active.disabled=a.primary||a.access==="investor";
@@ -829,7 +830,15 @@ function accountsPage() {
             try{const data=await post("/accounts/main",{id:a.id});await refresh();note.textContent=data.restart||"Compte principal changé.";}catch(error){note.textContent=friendly(error);}});
           append(actions,again,main,remove);
         }
-        append(item,actions);if(!a.primary&&a.kind==="demo"&&a.access==="trading")append(item,accountSystemsPanel(a,headers,note,known));append(list,item);
+        append(body,actions);if(!a.primary&&a.kind==="demo"&&a.access==="trading")append(body,accountSystemsPanel(a,headers,note,known));
+        // an arrow in the header folds the card (its choice is remembered per account in this browser)
+        const closedKey=`accountCardClosed:${a.id}`;
+        const toggle=node("button","account-toggle","▾");toggle.type="button";
+        const setOpen=open=>{body.hidden=!open;toggle.textContent=open?"▾":"▸";toggle.title=open?"Replier cette carte":"Déplier cette carte";toggle.setAttribute("aria-label",toggle.title);toggle.setAttribute("aria-expanded",open?"true":"false");};
+        let startOpen=true;try{startOpen=localStorage.getItem(closedKey)!=="1";}catch(error){startOpen=true;}
+        setOpen(startOpen);
+        toggle.addEventListener("click",()=>{const open=body.hidden;setOpen(open);try{localStorage.setItem(closedKey,open?"0":"1");}catch(error){}});
+        append(head,toggle);append(item,head,body);append(list,item);
       });
     }catch(error){note.textContent=friendly(error);}
   }

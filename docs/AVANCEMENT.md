@@ -741,3 +741,7 @@ Demande de l'utilisateur : garder « test 1 » et « test 2 » ; « test 1 » re
 ## 30 novembre 2026 - Remise à zéro des compteurs du jour après la seconde remise du solde (13:28, heure de Paris)
 
 Sur demande de l'utilisateur, après qu'il a remis le solde du compte démo à 10 000 $ (opération de solde de +4 760,60 $ à 12:28 UTC, qui relance aussi la mesure de la perte du jour du compte) : les enregistrements `grid:day:real:*` (Volatility 10, Boom 500, Crash 500, or) ont été vidés après une copie hors du dépôt (Volatility 10 : +93,14 $ sur 38 cycles ; Boom 500 : +125,55 $ sur 105 cycles ; or : −5 009,62 $ sur 36 cycles, « perte du jour »). L'application les a recréés au regard suivant : capital de départ du jour 10 000 $, gain 0, 0 cycle, aucune limite. Réglages, historique et cycles ouverts non touchés. L'or reste sans cycle réel (pas de lot fixe), ses simulations continuent.
+
+## 30 novembre 2026 - Page Comptes : une flèche replie chaque carte de compte
+
+Demande de l'utilisateur : une petite flèche sur chaque carte de compte connecté pour la fermer, pour un visuel plus propre. Chaque carte a maintenant une flèche à droite de son en-tête (▾ ouverte, ▸ repliée) : replier ne laisse que le type, le nom et l'identifiant du compte (de 2 128 à 60 pixels de haut sur la carte d'essai) ; le choix est retenu par compte dans le navigateur (stockage local, la page marche sans) et survit à l'actualisation de la liste. Vérifié à l'écran sur un serveur d'essai avec un faux compte. Aucun changement côté serveur.
