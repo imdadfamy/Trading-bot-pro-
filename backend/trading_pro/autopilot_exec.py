@@ -57,6 +57,9 @@ class Executor:
     terminal_path: str | None = None
     timeout_ms: int = 20000
     portable: bool = False  # the terminal is a private copy of MetaTrader (see connect_demo)
+    # An account other than the main one has its own switches: the main account leaving the automatic orders (kill reason "mode_change") does not stop it,
+    # only the emergency stop does (the same rule as the grid's).
+    ignore_mode_stop: bool = False
     sleep: object = time.sleep
     live_wait_seconds: float = LIVE_WAIT_SECONDS
 
@@ -270,7 +273,7 @@ class Executor:
 
     def _send(self, store, *, decision_id, symbol, side, arm, plan, limits, risk, ai_spend, offset_hours, now, halt,
               rationale, basket=None) -> dict:
-        if store.killed(for_grid=bool(basket)):  # the grid has its own switch: switching the automatic orders off does not stop it
+        if store.killed(for_grid=bool(basket) or self.ignore_mode_stop):  # the grid has its own switch: switching the automatic orders off does not stop it
             raise Refused("stopped", "The stop on new entries is active")
         if store.journal.intent(decision_id) is not None:  # idempotence: one decision, one attempt, ever
             raise Refused("duplicate", "This decision already has an order intent: never resent")

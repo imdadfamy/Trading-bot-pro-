@@ -248,6 +248,20 @@ class SendTests(Base):
                          NS(type=1, time=today - 2, profit=-300.0, commission=0.0, swap=0.0)]
         self.assertAlmostEqual(Executor._daily_start_equity(old, NS(balance=9700.0), utcnow(), 0.0), 10000.0)
 
+    def test_an_executor_of_another_account_ignores_the_mode_stop_but_never_the_emergency_stop(self):
+        self.store.set_killed("mode_change")                                           # the main account left the automatic orders
+        refused = self.send(AutoMT5(), decision_id="main")
+        self.assertEqual((refused["state"], refused["code"]), ("refused", "stopped"))   # its own single orders are stopped
+        other = self.executor(AutoMT5())
+        other.ignore_mode_stop = True
+        report = other.send(self.store, decision_id="other", symbol="XAUUSD", side="BUY", arm="skills:director", plan=PLAN, limits=Limits(),
+                            risk=RISK, ai_spend=0.0, offset_hours=0.0, now=utcnow(), halt=None, rationale="test")
+        self.assertNotEqual(report.get("code"), "stopped", report)                      # an account with its own switches is not
+        self.store.set_killed()                                                          # but a real emergency stops it too
+        report = other.send(self.store, decision_id="other2", symbol="XAUUSD", side="BUY", arm="skills:director", plan=PLAN, limits=Limits(),
+                            risk=RISK, ai_spend=0.0, offset_hours=0.0, now=utcnow(), halt=None, rationale="test")
+        self.assertEqual((report["state"], report["code"]), ("refused", "stopped"))
+
     def test_a_fixed_lot_replaces_the_computed_volume_but_never_the_risk_capacity(self):
         fake = AutoMT5()
         report = self.send(fake, decision_id="f1", risk={**RISK, "fixed_lot": 0.05})

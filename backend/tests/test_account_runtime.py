@@ -323,6 +323,22 @@ class AccountSoloTests(RuntimeBase):
         self.assertEqual(self.main_broker.sent, [])
         self.assertEqual(len(self.brokers["a1"].sent), 1)
 
+    def test_the_main_account_leaving_the_automatic_orders_does_not_stop_an_account_but_an_emergency_does(self):
+        self.add_account("a1", active=0)
+        self.solo("a1")
+        autopilot.set_mode(self.store, "demo_auto", author="t", execution_available=True)
+        autopilot.set_mode(self.store, "observe", author="t")                                # the main account leaves the automatic orders
+        self.assertTrue(self.store.killed())                                                  # (which sets the stop, for ITS single orders)
+        self.assertEqual(self.store.state_get("kill_reason"), "mode_change")
+        self.decide()
+        self.assertEqual(self.execute()["accounts"]["a1"], {"det:graph": "open"})            # the account's own switch is on: it trades
+        self.add_account("a2", active=0)
+        self.solo("a2")                                                                      # (an account with no position yet on this instrument)
+        self.store.set_killed()                                                              # a real emergency stops every account
+        self.decide("cyc2")
+        self.assertEqual(self.execute("cyc2")["accounts"]["a2"], {"all": "stopped"})
+        self.assertEqual(self.brokers["a2"].sent, [])
+
     def test_one_failing_account_never_stops_the_analysis_or_the_other_accounts(self):
         self.add_account("a1", active=0); self.add_account("a2", active=0)
         self.solo("a1"); self.solo("a2")

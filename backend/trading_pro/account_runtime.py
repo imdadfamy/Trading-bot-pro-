@@ -48,6 +48,11 @@ class AccountPilot:
 
     # The single orders are the pilot's own code, run on this account: the same methods, bound to this account's store and executor.
     _execute_arms = Autopilot._execute_arms
+
+    def _orders_stopped(self) -> bool:
+        """An account's single orders have their own switch: the main account leaving the automatic orders does not stop them, an emergency does."""
+        return self.store.killed(for_grid=True)
+
     _opposite_signal = Autopilot._opposite_signal
     _members_of = Autopilot._members_of
     _live_profit = Autopilot._live_profit
@@ -78,7 +83,7 @@ class AccountRuntimes:
         if not password:
             raise RuntimeError("mot de passe introuvable")
         return Executor(self.accounts._mt5(), int(row["login"]), row["server"], password, row["terminal_path"] or None,
-                        portable=bool(row["dedicated"]))
+                        portable=bool(row["dedicated"]), ignore_mode_stop=True)
 
     def refresh(self, force: bool = False) -> None:
         """Bring the runtimes in line with the registry: one per active DEMO account that can trade, none for the others."""

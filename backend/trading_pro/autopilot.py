@@ -716,7 +716,7 @@ class Autopilot:
         if here:  # a real position of the project is open on this instrument: it lives on its broker-side stop
             self._opposite_signal(symbol, here[0], rows, config, summary, now)
             return
-        if self.store.killed():
+        if self._orders_stopped():
             summary["orders"] = {"all": "stopped"}  # the emergency stop is active: analysis goes on, no attempt is made
             return
         for arm in config.get("execution_arms", []):
@@ -745,6 +745,10 @@ class Autopilot:
             summary.setdefault("orders", {})[arm] = report["state"] + (f":{report['code']}" if report.get("code") else "")
             if report["state"] != "refused":
                 return
+
+    def _orders_stopped(self) -> bool:
+        """Whether the single orders are stopped: by the emergency stop, or by the main account leaving the automatic orders (its mode)."""
+        return self.store.killed()
 
     def _members_of(self, order) -> list[dict]:
         basket_id = order.get("basket_id")
