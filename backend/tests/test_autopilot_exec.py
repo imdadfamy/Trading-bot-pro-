@@ -221,6 +221,33 @@ class SendTests(Base):
         self.assertEqual((report["state"], report["code"]), ("refused", "risk"))
         self.assertIn("Aggregate exposure", report["message"])
 
+    def test_the_day_starts_again_at_a_balance_reset_and_a_loss_after_it_is_still_caught(self):
+        today = int(datetime.now(timezone.utc).timestamp())
+        # 3 % was lost this morning, then the demo balance was reset to 10 000: the losses from before the reset no longer count
+        fake = AutoMT5(equity=10000.0)
+        fake.day_deals = [NS(type=1, time=today - 5, profit=-300.0, commission=0.0, swap=0.0),
+                          NS(type=2, time=today - 2, profit=5000.0, commission=0.0, swap=0.0)]
+        self.assertAlmostEqual(Executor._daily_start_equity(fake, NS(balance=10000.0), utcnow(), 0.0), 10000.0)
+        report = self.send(fake, decision_id="reset")
+        self.assertNotIn("Daily loss limit", report.get("message", ""), report)   # the account is at its starting point: orders may go
+        # without the reset the same morning blocks the orders (the case above)
+        morning = AutoMT5(equity=10000.0)
+        morning.day_deals = [NS(type=1, time=today - 5, profit=-300.0, commission=0.0, swap=0.0)]
+        self.assertAlmostEqual(Executor._daily_start_equity(morning, NS(balance=10000.0), utcnow(), 0.0), 10300.0)
+        # a loss AFTER the reset is still measured: 4 % lost since it
+        again = AutoMT5(equity=9600.0)
+        again.day_deals = [NS(type=2, time=today - 5, profit=5000.0, commission=0.0, swap=0.0),
+                           NS(type=1, time=today - 2, profit=-400.0, commission=0.0, swap=0.0)]
+        self.assertAlmostEqual(Executor._daily_start_equity(again, NS(balance=9600.0), utcnow(), 0.0), 10000.0)
+        report = self.send(again, decision_id="still-lost")
+        self.assertEqual((report["state"], report["code"]), ("refused", "risk"))
+        self.assertIn("Daily loss limit", report["message"])
+        # a deposit of an earlier day changes nothing: only today's operations move the start of the day
+        old = AutoMT5(equity=9700.0)
+        old.day_deals = [NS(type=2, time=today - 3 * 86400, profit=7000.0, commission=0.0, swap=0.0),
+                         NS(type=1, time=today - 2, profit=-300.0, commission=0.0, swap=0.0)]
+        self.assertAlmostEqual(Executor._daily_start_equity(old, NS(balance=9700.0), utcnow(), 0.0), 10000.0)
+
     def test_a_fixed_lot_replaces_the_computed_volume_but_never_the_risk_capacity(self):
         fake = AutoMT5()
         report = self.send(fake, decision_id="f1", risk={**RISK, "fixed_lot": 0.05})

@@ -32,6 +32,7 @@ from .mt5_send import SEND_ALLOWED
 from .mt5_status import ReadOnlyMT5, connect_demo
 
 DEAL_OUT = (1, 2, 3)  # DEAL_ENTRY_OUT, INOUT, OUT_BY
+CASH_FLOW_DEALS = (2, 3, 5, 6)  # MT5 deal types: balance operation, credit, correction, bonus: money in or out, not a trade
 REASONS = {0: "terminal", 1: "mobile", 2: "web", 3: "programme", 4: "stop", 5: "objectif", 6: "appel de marge"}
 MAX_TICK_AGE_SECONDS = 15.0
 AUTO_SPREAD_SHARE = 0.20  # automatic spread ceiling, as a share of the stop (the stop is ~10 median spreads: 10% refused half the quotes)
@@ -130,14 +131,22 @@ class Executor:
 
     @staticmethod
     def _daily_start_equity(mt5, account, now, offset_seconds) -> float:
-        """Equity at the start of the UTC day = balance minus what was realised since then."""
+        """Equity at the start of the UTC day = balance minus what was realised since then.
+
+        When money was put in or taken out today (a deposit, or the demo balance reset: deal types balance, credit, correction and
+        bonus), the day starts again at the LAST of those operations: only the trades closed after it count. Otherwise a demo account
+        reset to 10 000 after a losing morning kept being measured against the losses from before the reset (the history stays), so the
+        account looked 20 % down and every automatic order was refused until the next UTC day."""
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         deals = mt5.history_deals_get(start - timedelta(hours=14), now + timedelta(hours=14))
         if deals is None:
             raise Refused("account_unreadable", "Deal history could not be read: the daily loss cannot be measured")
+        today = [d for d in deals if getattr(d, "time", 0) - offset_seconds >= start.timestamp()]
+        flows = [getattr(d, "time", 0) for d in today if getattr(d, "type", None) in CASH_FLOW_DEALS]
+        since = max(flows) if flows else None  # the day starts again here
         realised = 0.0
-        for d in deals:
-            if getattr(d, "type", None) in (0, 1) and getattr(d, "time", 0) - offset_seconds >= start.timestamp():
+        for d in today:
+            if getattr(d, "type", None) in (0, 1) and (since is None or getattr(d, "time", 0) > since):
                 realised += (getattr(d, "profit", 0) or 0) + (getattr(d, "commission", 0) or 0) + \
                             (getattr(d, "swap", 0) or 0) + (getattr(d, "fee", 0) or 0)
         return float(account.balance) - realised
