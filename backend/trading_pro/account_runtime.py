@@ -77,7 +77,8 @@ class AccountRuntimes:
         password = self.accounts.vault.get(f"account-{row['account_id']}")
         if not password:
             raise RuntimeError("mot de passe introuvable")
-        return Executor(self.accounts._mt5(), int(row["login"]), row["server"], password, row["terminal_path"] or None)
+        return Executor(self.accounts._mt5(), int(row["login"]), row["server"], password, row["terminal_path"] or None,
+                        portable=bool(row["dedicated"]))
 
     def refresh(self, force: bool = False) -> None:
         """Bring the runtimes in line with the registry: one per active DEMO account that can trade, none for the others."""

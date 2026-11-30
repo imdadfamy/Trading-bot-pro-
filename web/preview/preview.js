@@ -657,8 +657,27 @@ function reportPage(data) {
   append(detail,info(data.reading_guide));
   const text=node("pre","report-text",data.markdown);append(detail,text);append(content,detail);
 }
+// A confirmation that stays on the page (no pop-up that a browser can block): the operator types the phrase under the button.
+function inlineConfirm(host, text, phrase, onConfirm) {
+  host.replaceChildren();
+  const box = node("div", "form");
+  const [lab, input] = formLabel(`Pour confirmer, écris exactement : ${phrase}`, "text", "");input.autocomplete = "off";
+  const ok = node("button", "", "Confirmer l'activation");ok.type = "button";
+  const cancel = node("button", "danger", "Annuler");cancel.type = "button";
+  const msg = node("div", "form-note");
+  const row = node("div", "pilot-actions");append(row, ok, cancel);
+  ok.addEventListener("click", async () => {
+    if (input.value.trim() !== phrase) {msg.textContent = "La phrase ne correspond pas : recopie-la exactement comme indiquée.";return;}
+    ok.disabled = true;msg.textContent = "Activation en cours…";
+    try {await onConfirm(input.value.trim());host.replaceChildren();}
+    catch (error) {msg.textContent = friendly(error);}
+    ok.disabled = false;});
+  cancel.addEventListener("click", () => host.replaceChildren());
+  append(box, node("div", "info", text), lab, row, msg);append(host, box);
+  try {host.scrollIntoView({block: "nearest", behavior: "smooth"});input.focus();} catch (error) {}
+}
 // The single orders of one account: switch them on for THIS account, choose the instruments and the lot or risk of each.
-function accountSoloBlock(a, sys, knownSymbols, post, noteEl, reload) {
+function accountSoloBlock(a, sys, knownSymbols, post, say, reload) {
   const solo = sys.solo || {};
   const on = !!solo.enabled;
   const box = node("div", "form");
@@ -690,22 +709,24 @@ function accountSoloBlock(a, sys, knownSymbols, post, noteEl, reload) {
     return {solo: {enabled}, traded_symbols: checks.filter(c => c.checked).map(c => c.dataset.symbol), execution_arms: arms.value.split(",").map(x => x.trim()).filter(Boolean), opposite_signal_policy: policy.value, instrument_risk};
   };
   const actions = node("div", "pilot-actions");
+  const confirmHost = node("div");
   const save = node("button", "", "Enregistrer les réglages des ordres simples");save.type = "button";
   save.addEventListener("click", async () => {save.disabled = true;
-    try {await post("/accounts/systems", {id: a.id, patch: collect(on)});noteEl.textContent = "Réglages des ordres simples enregistrés.";await reload();}
-    catch (error) {noteEl.textContent = friendly(error);}save.disabled = false;});
+    try {await post("/accounts/systems", {id: a.id, patch: collect(on)});await reload("Réglages des ordres simples enregistrés.");}
+    catch (error) {say(friendly(error));}save.disabled = false;});
   const toggle = node("button", on ? "danger" : "", on ? "Arrêter les ordres simples de ce compte" : "Activer les ordres simples sur ce compte");toggle.type = "button";
   toggle.addEventListener("click", async () => {
-    const patch = collect(!on);let confirmText = "";
-    if (!on) {
-      if (!patch.traded_symbols.length) {noteEl.textContent = "Coche au moins un instrument pour les ordres simples de ce compte.";return;}
-      confirmText = typeof prompt === "function" ? (prompt(`Activer les ordres simples RÉELS sur le compte démo « ${a.label} » (${a.login}) : ${patch.traded_symbols.join(", ")}, méthode ${patch.execution_arms.join(", ")}.\n\nPour confirmer, écris exactement : ACTIVER LES ORDRES AUTOMATIQUES DEMO`) || "") : "";
-      if (!confirmText)return;
+    const patch = collect(!on);
+    if (on) {
+      toggle.disabled = true;
+      try {await post("/accounts/systems", {id: a.id, patch, confirm: ""});await reload("Ordres simples arrêtés sur ce compte.");}
+      catch (error) {say(friendly(error));}toggle.disabled = false;return;
     }
-    toggle.disabled = true;
-    try {await post("/accounts/systems", {id: a.id, patch, confirm: confirmText});noteEl.textContent = !on ? "Ordres simples activés sur ce compte." : "Ordres simples arrêtés sur ce compte.";await reload();}
-    catch (error) {noteEl.textContent = friendly(error);}toggle.disabled = false;});
-  append(actions, toggle, save);append(box, actions);
+    if (!patch.traded_symbols.length) {say("Coche au moins un instrument pour les ordres simples de ce compte, puis clique de nouveau sur « Activer ».");return;}
+    inlineConfirm(confirmHost, `Activer les ordres simples RÉELS sur le compte démo « ${a.label} » (${a.login}) : ${patch.traded_symbols.join(", ")}, méthode ${patch.execution_arms.join(", ")}.`, "ACTIVER LES ORDRES AUTOMATIQUES DEMO",
+      async typed => {await post("/accounts/systems", {id: a.id, patch, confirm: typed});await reload("Ordres simples activés sur ce compte.");});
+  });
+  append(actions, toggle, save);append(box, actions, confirmHost);
   return box;
 }
 // The systems of one connected account: switch the grid on for THIS account and set its own parameters (the analysis is common to all accounts).
@@ -716,7 +737,7 @@ function accountSystemsPanel(a, headers, noteEl, knownSymbols) {
   const body = node("div", "form");append(box, body);
   const pctNow = v => v == null ? "" : Number((v * 100).toFixed(4));
   const post = (path, payload) => get(path, {method: "POST", headers: headers(), body: JSON.stringify(payload)});
-  async function load() {
+  async function load(message) {
     body.replaceChildren();
     let sys;
     try { sys = (await get(`/accounts/systems?id=${encodeURIComponent(a.id)}`, {headers: {"X-Operator-Key": headers()["X-Operator-Key"]}})).systems; }
@@ -726,7 +747,9 @@ function accountSystemsPanel(a, headers, noteEl, knownSymbols) {
     const strip = node("div", "pilot-strip");
     append(strip, node("span", `chip ${on ? "buy" : ""}`, on ? "GRILLE ACTIVE SUR CE COMPTE" : "GRILLE ARRÊTÉE SUR CE COMPTE"),
       node("span", "sub", `· ${sys.runs ? "compte actif" : "compte NON actif : coche « Actif » ci-dessus pour qu'il prenne des positions"}`));
-    append(body, strip);
+    const bodyNote = node("div", "form-note");bodyNote.hidden = true;
+    const say = text => {bodyNote.textContent = text;bodyNote.hidden = !text;try {bodyNote.scrollIntoView({block: "nearest", behavior: "smooth"});} catch (error) {}};
+    append(body, strip, bodyNote);
     const st = sys.grid_status || {};
     const lines = [];
     Object.entries(st.real || {}).forEach(([symbol, c]) => lines.push(`${symbol} : cycle ouvert, ${c.side === "BUY" ? "achats" : "ventes"}, ${c.sent} position${c.sent > 1 ? "s" : ""}, lot ${c.lot}`));
@@ -769,24 +792,26 @@ function accountSystemsPanel(a, headers, noteEl, knownSymbols) {
         if (Object.keys(own).length)patch.per_symbol[r.name] = own;});
       return patch;
     };
+    const confirmHost = node("div");
     const save = node("button", "", "Enregistrer les réglages de ce compte");save.type = "button";
     save.addEventListener("click", async () => {save.disabled = true;
-      try {await post("/accounts/systems", {id: a.id, patch: {grid: collect(on)}});noteEl.textContent = "Réglages du compte enregistrés.";await load();}
-      catch (error) {noteEl.textContent = friendly(error);}save.disabled = false;});
+      try {await post("/accounts/systems", {id: a.id, patch: {grid: collect(on)}});await load("Réglages de la grille de ce compte enregistrés.");}
+      catch (error) {say(friendly(error));}save.disabled = false;});
     const toggle = node("button", on ? "danger" : "", on ? "Arrêter la grille de ce compte (le cycle en cours se termine seul)" : "Activer la grille sur ce compte");toggle.type = "button";
     toggle.addEventListener("click", async () => {
       const patch = collect(!on);
-      let confirmText = "";
-      if (!on) {
-        if (!patch.symbols.length) {noteEl.textContent = "Coche au moins un instrument pour la grille de ce compte.";return;}
-        confirmText = typeof prompt === "function" ? (prompt(`Activer la grille RÉELLE sur le compte démo « ${a.label} » (${a.login}) : ${patch.symbols.join(", ")}, jusqu'à ${patch.positions} positions par cycle, perte du jour jusqu'à ${Math.round((patch.max_day_loss_pct ?? 0.05) * 100)} % du capital.\n\nPour confirmer, écris exactement : ACTIVER LA GRILLE DEMO`) || "") : "";
-        if (!confirmText)return;
+      if (on) {
+        toggle.disabled = true;
+        try {await post("/accounts/systems", {id: a.id, patch: {grid: patch}, confirm: ""});await load("Grille arrêtée sur ce compte.");}
+        catch (error) {say(friendly(error));}toggle.disabled = false;return;
       }
-      toggle.disabled = true;
-      try {await post("/accounts/systems", {id: a.id, patch: {grid: patch}, confirm: confirmText});noteEl.textContent = !on ? "Grille activée sur ce compte." : "Grille arrêtée sur ce compte.";await load();}
-      catch (error) {noteEl.textContent = friendly(error);}toggle.disabled = false;});
-    append(actions, toggle, save);append(body, actions);
-    append(body, accountSoloBlock(a, sys, knownSymbols, post, noteEl, load));
+      if (!patch.symbols.length) {say("Coche au moins un instrument pour la grille de ce compte, puis clique de nouveau sur « Activer ».");return;}
+      inlineConfirm(confirmHost, `Activer la grille RÉELLE sur le compte démo « ${a.label} » (${a.login}) : ${patch.symbols.join(", ")}, jusqu'à ${patch.positions} positions par cycle, perte du jour jusqu'à ${Math.round((patch.max_day_loss_pct ?? 0.05) * 100)} % du capital.`, "ACTIVER LA GRILLE DEMO",
+        async typed => {await post("/accounts/systems", {id: a.id, patch: {grid: patch}, confirm: typed});await load("Grille activée sur ce compte.");});
+    });
+    append(actions, toggle, save);append(body, actions, confirmHost);
+    append(body, accountSoloBlock(a, sys, knownSymbols, post, say, load));
+    if (message) say(message);
   }
   load();
   return box;

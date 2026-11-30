@@ -207,6 +207,14 @@ class AccountGridTests(RuntimeBase):
         self.runtimes.refresh(force=True)
         self.assertEqual([p.account_id for p in self.runtimes.pilots()], ["a1"])
 
+    def test_the_executor_of_an_account_with_a_private_copy_runs_in_the_copy_s_own_mode(self):
+        self.add_account("a1", active=0)
+        with self.store.journal.connect() as db:
+            db.execute("UPDATE accounts SET dedicated=1, terminal_path=? WHERE account_id='a1'", ("C:/copies/a1/terminal64.exe",))
+        row = [r for r in self.service._rows(self.store, "SELECT * FROM accounts WHERE account_id='a1'")][0]
+        executor = AccountRuntimes(self.pilot, self.service)._build_executor(row)
+        self.assertEqual((executor.login, executor.terminal_path, executor.portable), (row["login"], "C:/copies/a1/terminal64.exe", True))
+
     def test_an_account_whose_executor_cannot_be_built_is_left_out_and_said(self):
         self.add_account("a1", active=0)
         self.switch_on("a1")
