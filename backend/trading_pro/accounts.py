@@ -12,7 +12,9 @@ import ctypes
 import json
 import re
 import shutil
+import subprocess
 import sys
+import time
 import uuid
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -23,7 +25,7 @@ from .mt5_status import DEFAULT_PATTERNS, DEFAULT_TERMINAL, ReadOnlyMT5
 KINDS = ("demo", "real")
 ACCESS = ("trading", "investor")
 ENTROPY = b"trading-intelligence-pro:account-password"
-LOGIN_ERRORS = {-6: "identifiant, mot de passe ou serveur refusé par le courtier", -10005: "délai dépassé : le serveur ne répond pas",
+LOGIN_ERRORS = {-6: "identifiant, mot de passe ou serveur refusé par le courtier", -10005: "délai dépassé : MetaTrader ne répond pas (une copie toute neuve met environ une minute à démarrer : réessaie)",
                 -10003: "MetaTrader introuvable à cet emplacement", -10004: "MetaTrader ne démarre pas", -2: "paramètres de connexion invalides",
                 -5: "connexion impossible : MetaTrader n'a pas répondu"}
 COPY_IGNORE = shutil.ignore_patterns("Bases", "Logs", "Tester", "*.log", "uninstall.exe", "Profiles", "Sounds")
@@ -125,6 +127,53 @@ def make_dedicated_terminal(source_exe: Path, destination: Path) -> Path:
     return destination / source.name
 
 
+def _launch_terminal(exe: Path) -> None:
+    """Start a private copy of MetaTrader in its own folder (portable mode), detached from this program."""
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen([str(exe), "/portable"], cwd=str(exe.parent), creationflags=flags, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _stop_terminal(exe: Path) -> None:
+    """Close the MetaTrader that runs from THIS copy (matched by its program path: no other terminal is touched)."""
+    path = str(exe).replace("'", "''")
+    command = f"Get-Process terminal64 -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq '{path}' }} | Stop-Process -Force"
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", command], timeout=30, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _newest_log(folder: Path) -> str:
+    try:
+        logs = sorted(Path(folder).glob("*.log"), key=lambda f: f.stat().st_mtime)
+        raw = logs[-1].read_bytes() if logs else b""
+    except OSError:
+        return ""
+    for encoding in ("utf-16", "utf-8", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeError:
+            continue
+    return ""
+
+
+FIRST_START_DONE = "full recompilation has been finished"
+READY_PAUSE = 8.0  # seconds, once the first start is done, for the connection service to open
+
+
+def wait_first_start(exe: Path, *, seconds: float = 150.0, poll: float = 2.0, sleep=time.sleep, clock=time.monotonic) -> bool:
+    """Wait until a fresh private copy has finished its first start (it compiles its own files and updates itself, about a minute): the
+    connection check gives up after 20 s, so a copy still busy with that would be refused as "not answering". True when it is ready."""
+    deadline = clock() + seconds
+    while clock() < deadline:
+        if FIRST_START_DONE in _newest_log(Path(exe).parent / "logs"):
+            sleep(READY_PAUSE)
+            return True
+        sleep(poll)
+    return False
+
+
 # ---------------------------------------------------------------- the connection check
 def check_connection(module, *, kind: str, login: int, server: str, password: str, terminal_path: str | None = None,
                      portable: bool = False, access: str = "trading", timeout_ms: int = 20000) -> dict:
@@ -180,10 +229,14 @@ def _sample(names: list[str], limit: int = 12) -> list[str]:
 # ---------------------------------------------------------------- the registry
 class AccountService:
     def __init__(self, store, vault_dir: Path, terminals_dir: Path, *, module=None, lock=None, primary_terminal: str | None = None,
-                 backend=None):
+                 backend=None, launcher=None, stopper=None, first_start_seconds: float = 150.0, orphan_age_seconds: float = 600.0):
         self.store, self.terminals_dir, self.lock = store, Path(terminals_dir), lock
         self.vault = Vault(vault_dir, backend)
         self._module = module
+        # With a MetaTrader module given (the tests), no real program is started or closed unless a launcher or a stopper is given too.
+        self._launcher = launcher if launcher is not None else (None if module is not None else _launch_terminal)
+        self._stopper = stopper if stopper is not None else (None if module is not None else _stop_terminal)
+        self.first_start_seconds, self.orphan_age_seconds = first_start_seconds, orphan_age_seconds
         self.primary_terminal = primary_terminal or (str(DEFAULT_TERMINAL) if Path(DEFAULT_TERMINAL).is_file() else None)
 
     # -- helpers
@@ -354,6 +407,33 @@ class AccountService:
                 return run()
         return run()
 
+    def _discard_copy(self, account_id: str) -> None:
+        folder = self.terminals_dir / account_id
+        if self._stopper is not None:
+            for exe in folder.glob("terminal64.exe"):
+                self._stopper(exe)
+            time.sleep(1.5)  # Windows lets go of the files a moment after the program closes
+        for _ in range(3):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not folder.exists():
+                return
+            time.sleep(1.0)
+
+    def _purge_orphans(self) -> None:
+        """Private copies left behind by an attempt that failed (before this was cleaned up properly): closed and deleted, when they belong to no
+        account and are not new (an attempt that is running right now must not be touched)."""
+        if not self.terminals_dir.is_dir():
+            return
+        known = {r["account_id"] for r in self._rows(self.store, "SELECT account_id FROM accounts")}
+        for folder in self.terminals_dir.iterdir():
+            try:
+                old_enough = time.time() - folder.stat().st_ctime >= self.orphan_age_seconds
+            except OSError:
+                continue
+            if folder.is_dir() and folder.name not in known and old_enough:
+                self._discard_copy(folder.name)
+                self.store.journal.log("account.orphan_removed", folder.name, {"folder": folder.name})
+
     # -- the operations
     def test(self, raw: dict) -> dict:
         """Connect with what was typed, show what was found, save nothing."""
@@ -366,12 +446,16 @@ class AccountService:
     def create(self, raw: dict, author: str) -> dict:
         spec = self._spec(raw)
         account_id = uuid.uuid4().hex[:12]
+        self._purge_orphans()
         path, dedicated = self._terminal(spec["terminal"], account_id, create=True)
         try:
+            if dedicated and self._launcher is not None:
+                self._launcher(Path(path))
+                wait_first_start(Path(path), seconds=self.first_start_seconds)  # outside the pilot's lock: the pilot keeps working meanwhile
             check = self._check(spec, path, dedicated)
         except Exception:
             if dedicated:
-                shutil.rmtree(self.terminals_dir / account_id, ignore_errors=True)  # no half-made copy is kept
+                self._discard_copy(account_id)  # no half-made copy is kept, and its MetaTrader window is closed
             raise
         self.vault.put(f"account-{account_id}", spec["password"])
         with self.store.journal.connect() as db:
@@ -434,7 +518,7 @@ class AccountService:
             raise ValueError("Le compte principal est défini dans .env.local : il ne se supprime pas ici")
         self.vault.delete(f"account-{account_id}")
         if row["dedicated"]:
-            shutil.rmtree(self.terminals_dir / account_id, ignore_errors=True)
+            self._discard_copy(account_id)
         with self.store.journal.connect() as db:
             db.execute("DELETE FROM accounts WHERE account_id=?", (account_id,))
         self.store.journal.log("account.deleted", account_id, {"label": row["label"], "login": row["login"], "author": author})

@@ -167,6 +167,85 @@ class ServiceBase(unittest.TestCase):
         return events + rows
 
 
+class PrivateCopyStartTests(ServiceBase):
+    """A new private copy of MetaTrader needs about a minute for its first start: it is started and waited for BEFORE the connection check,
+    closed and removed when the connection fails, and a copy left behind by an older failed attempt is cleaned up."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(self.folder.name)
+        self.started, self.stopped = [], []
+
+        def launcher(exe):
+            self.started.append(Path(exe))
+            logs = Path(exe).parent / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            line = "CI 0 12:33:38 Compiler " + accounts.FIRST_START_DONE
+            (logs / "20261130.log").write_bytes(("KS 0 12:33:16 Terminal started\n" + line).encode("utf-16"))
+        self.service = AccountService(self.store, root / "vault", root / "terminals", module=lambda: self.terminal, lock=self.lock,
+                                      primary_terminal=str(self.source / "terminal64.exe"), backend=TestBackend(),
+                                      launcher=launcher, stopper=lambda exe: self.stopped.append(Path(exe)), first_start_seconds=3.0,
+                                      orphan_age_seconds=0.0)
+        pause = mock.patch.object(accounts, "READY_PAUSE", 0.0)
+        pause.start()
+        self.addCleanup(pause.stop)
+
+    def test_the_copy_is_started_and_waited_for_before_the_connection_is_checked(self):
+        order = []
+        original = self.terminal.initialize
+        self.terminal.initialize = lambda **o: (order.append(("check", bool(self.started))), original(**o))[1]
+        account = self.service.create(spec(terminal="dedicated"), "t")
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(self.started[0].parent.name, account["id"])
+        self.assertEqual(order, [("check", True)])                                   # the connection was tried after the copy was started
+        self.assertEqual(self.stopped, [])                                           # and the copy stays open: the account uses it
+
+    def test_a_failed_connection_closes_the_copy_and_removes_its_folder(self):
+        self.terminal.fail_code = -6
+        with self.assertRaises(RuntimeError):
+            self.service.create(spec(terminal="dedicated"), "t")
+        self.assertEqual(len(self.stopped), 1)                                       # its MetaTrader window was closed
+        self.assertEqual(self.stopped[0].name, "terminal64.exe")
+        self.assertEqual(list((Path(self.folder.name) / "terminals").glob("*")), [])
+        self.assertEqual(self.service.list()["accounts"], [])
+
+    def test_a_copy_that_never_finishes_starting_is_still_tried_and_then_cleaned_up_when_it_does_not_answer(self):
+        self.service._launcher = lambda exe: self.started.append(Path(exe))          # no log: the first start never ends
+        self.terminal.fail_code = -10005
+        with mock.patch.object(accounts.time, "sleep", lambda s: None):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.service.create(spec(terminal="dedicated"), "t")
+        self.assertIn("réessaie", str(ctx.exception))                                 # the message says what to do
+        self.assertEqual(len(self.stopped), 1)
+
+    def test_a_copy_left_behind_by_an_older_failed_attempt_is_closed_and_deleted_but_a_registered_one_is_kept(self):
+        kept = self.service.create(spec(terminal="dedicated", label="Gardé"), "t")
+        orphan = Path(self.folder.name) / "terminals" / "oldattempt01"
+        (orphan / "logs").mkdir(parents=True)
+        (orphan / "terminal64.exe").write_text("exe")
+        self.terminal.login = 556
+        self.service.create(spec(terminal="dedicated", label="Nouveau", login="556"), "t")
+        self.assertFalse(orphan.exists())
+        self.assertIn(orphan / "terminal64.exe", self.stopped)
+        self.assertTrue((Path(self.folder.name) / "terminals" / kept["id"]).exists())
+        self.assertIn("account.orphan_removed", [e["kind"] for e in self.store.journal.events(30)])
+
+    def test_waiting_for_the_first_start_gives_up_after_the_delay_and_stops_as_soon_as_it_is_done(self):
+        ticks = iter(range(1000))
+        copy = Path(self.folder.name) / "waiting" / "terminal64.exe"
+        copy.parent.mkdir(parents=True)
+        self.assertFalse(accounts.wait_first_start(copy, seconds=5, poll=1, sleep=lambda s: None, clock=lambda: next(ticks)))
+        (copy.parent / "logs").mkdir()
+        (copy.parent / "logs" / "a.log").write_bytes(accounts.FIRST_START_DONE.encode("utf-16"))
+        self.assertTrue(accounts.wait_first_start(copy, seconds=5, poll=1, sleep=lambda s: None, clock=lambda: 0))
+
+    def test_deleting_an_account_closes_its_copy_too(self):
+        account = self.service.create(spec(terminal="dedicated"), "t")
+        self.service.delete(account["id"], "t")
+        self.assertEqual(len(self.stopped), 1)
+        self.assertFalse((Path(self.folder.name) / "terminals" / account["id"]).exists())
+
+
 class RegistryTests(ServiceBase):
     def test_a_demo_account_is_connected_checked_and_listed_without_its_password(self):
         account = self.service.create(spec(), "t")

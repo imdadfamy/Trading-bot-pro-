@@ -855,7 +855,7 @@ function accountsPage() {
   testButton.addEventListener("click",async()=>{result.textContent="Connexion en cours…";testButton.disabled=true;
     try{const data=await post("/accounts/test",spec());const c=data.check;result.textContent=`Connecté : compte ${kindLabel[c.kind]}, ${num(c.balance)} ${c.currency}, trading ${c.trading_allowed?"autorisé":"non autorisé"}, « Trading algo » ${c.algo_allowed?"allumé":"éteint"}, ${c.symbols_total} instruments (dont ${c.symbols_sample.join(", ")||"aucun de ceux suivis"}).`;}
     catch(error){result.textContent=friendly(error);}testButton.disabled=false;});
-  saveButton.addEventListener("click",async()=>{result.textContent="Connexion et enregistrement en cours…";saveButton.disabled=true;
+  saveButton.addEventListener("click",async()=>{result.textContent=terminalSelect.value==="dedicated"?"Création de la copie de MetaTrader, premier démarrage (compte jusqu'à deux minutes, ne ferme pas la page), puis connexion…":"Connexion et enregistrement en cours…";saveButton.disabled=true;
     try{await post("/accounts",spec());passInput.value="";formCard.hidden=true;nameInput.value=loginInput.value=serverInput.value="";await refresh();note.textContent="Compte connecté et enregistré. Son mot de passe est chiffré.";}
     catch(error){result.textContent=friendly(error);}saveButton.disabled=false;});
 }

@@ -89,6 +89,7 @@
     "account.connected": "Compte connecté à l'application",
     "account.updated": "Compte modifié",
     "account.deleted": "Compte supprimé",
+    "account.orphan_removed": "Copie de MetaTrader laissée par une connexion ratée : fermée et supprimée",
     "account.systems_changed": "Système activé, arrêté ou réglé sur un compte connecté",
     "account.runtime_failed": "Un compte connecté n'a pas pu démarrer ses systèmes (mot de passe ou MetaTrader introuvable) : les autres comptes continuent",
     "autopilot.grid_switched": "Grille réelle allumée ou éteinte depuis le bouton",
