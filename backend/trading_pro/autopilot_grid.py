@@ -304,8 +304,18 @@ class GridEngine:
         value = atr(slow)
         if not bars or not value:
             return
+        grid = self._sim_view(grid)
         for name, step_atr, coin in self.variants(grid):
             self._sim_variant(symbol, config, grid, name, step_atr, coin, bars, value, per_unit, now)
+
+    @staticmethod
+    def _sim_view(grid: dict) -> dict:
+        """The settings the simulations follow: the real grid's, except that no day target and no day loss stops a simulation (unless
+        ``sim_day_limits`` asks for it). A simulation is a measurement: stopped for the day after a gain or a loss, it would hide the rest of the
+        day. The cycle's own global stop stays, it is part of the method."""
+        if grid.get("sim_day_limits"):
+            return grid
+        return {**grid, "day_target_pct": None, "day_target_usd": None, "max_day_loss_pct": 1.0}
 
     def _sim_variant(self, symbol, config, grid, name, step_atr, coin, bars, value, per_unit, now) -> None:
         key = f"grid:sim:{symbol}:{name}"
@@ -364,7 +374,7 @@ class GridEngine:
         day = state["day"]
         day["realised"] += pnl
         day["cycles"] += 1
-        day["done"] = G.day_finished(day, grid_config(get_config(self.store)))
+        day["done"] = G.day_finished(day, self._sim_view(grid_config(get_config(self.store))))
         state["cycle"] = None
 
     # ------------------------------------------------------------ the real demo grid

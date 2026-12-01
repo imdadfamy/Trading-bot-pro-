@@ -38,6 +38,7 @@ DEFAULT_GRID = {
     "analysis_min_gap_minutes": 1, "max_analyses_per_hour": 40, "direction_max_age_minutes": 5,
     "sim_steps": [1.0, 2.0],     # extra simulated grids with these steps (x ATR) beside the main one
     "sim_coin": True,            # and a simulated grid whose direction is a coin flip (does the direction matter?)
+    "sim_day_limits": False,     # False: no day target and no day loss stops a SIMULATED grid (it is a measurement: stopped, it would hide the rest of the day)
     "value_per_unit": {"XAUUSD": 100.0},  # money per price unit per lot, used by the simulation (the broker's own value is used live)
     # Per instrument (anything left out follows the settings above): fixed_lot, step_atr, positions, window_start, window_end, hard_close,
     # all_days (true = every day, for a market that never closes such as the synthetic indices).
@@ -91,7 +92,7 @@ def grid_error(item) -> str | None:
     """Why this grid setting is refused, or None when it is valid."""
     if not isinstance(item, dict) or set(item) - set(DEFAULT_GRID):
         return "grid must be a dictionary of known settings"
-    for key in ("enabled", "simulate", "sim_coin", "real_lot_from_capital"):
+    for key in ("enabled", "simulate", "sim_coin", "real_lot_from_capital", "sim_day_limits"):
         if key in item and not isinstance(item[key], bool):
             return f"grid.{key} must be true or false"
     if item.get("open_mode", "all") not in ("all", "progressive"):

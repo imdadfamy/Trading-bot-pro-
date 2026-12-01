@@ -310,12 +310,28 @@ class SimulationTests(unittest.TestCase):
         self.run_path([4000.0] * 6, start=at(2, 3, 0))
         self.assertIsNone(json.loads(self.store.state_get("grid:sim:XAUUSD:x2"))["cycle"])
 
-    def test_the_target_of_the_day_stops_the_next_cycle(self):
-        autopilot.set_config(self.store, {"grid": {"day_target_usd": 5}}, author="t")
+    def test_the_target_of_the_day_stops_the_next_cycle_only_when_the_simulation_is_asked_to_follow_the_day_limits(self):
+        autopilot.set_config(self.store, {"grid": {"day_target_usd": 5, "sim_day_limits": True}}, author="t")
         step = 2.0 * autopilot.atr(self.slow)
         self.run_path([4000.0] * 3 + [4000.0 - step * 1.2] * 2 + [4000.0 + 3.0] * 3 + [4000.0] * 8)
         self.assertEqual(len(self.cycles()), 1)                             # one cycle reached the target; none after it
         self.assertEqual(json.loads(self.store.state_get("grid:sim:XAUUSD:x2"))["day"]["done"], "objectif du jour")
+
+    def test_a_simulation_is_a_measurement_so_no_day_target_and_no_day_loss_stops_it_by_default(self):
+        self.assertFalse(G.DEFAULT_GRID["sim_day_limits"])
+        autopilot.set_config(self.store, {"grid": {"day_target_usd": 5, "max_day_loss_pct": 0.01}}, author="t")   # tight limits, as the real grid may have
+        step = 2.0 * autopilot.atr(self.slow)
+        self.run_path([4000.0] * 3 + [4000.0 - step * 1.2] * 2 + [4000.0 + 3.0] * 3 + [4000.0] * 8)
+        self.assertEqual(len(self.cycles()), 1)                             # the first cycle passed the 5 $ target of the day ...
+        state = json.loads(self.store.state_get("grid:sim:XAUUSD:x2"))
+        self.assertIsNone(state["day"]["done"])                             # ... which did not stop the day,
+        self.assertIsNotNone(state["cycle"])                                # and the next cycle opened at once
+        # the real grid keeps its own limits: the same settings still stop a real day
+        real = G.day_state(None, "2026-12-02", 10000.0)
+        real["realised"] = -150.0
+        self.assertEqual(G.day_finished(real, {**G.DEFAULT_GRID, "max_day_loss_pct": 0.01}), "perte du jour")
+        self.assertEqual(GridEngine._sim_view({**G.DEFAULT_GRID, "max_day_loss_pct": 0.01, "day_target_usd": 5})["max_day_loss_pct"], 1.0)
+        self.assertEqual(GridEngine._sim_view({**G.DEFAULT_GRID, "max_day_loss_pct": 0.01, "sim_day_limits": True})["max_day_loss_pct"], 0.01)
 
     def test_the_coin_control_and_the_other_steps_run_beside_the_main_grid(self):
         autopilot.set_config(self.store, {"grid": {"sim_steps": [1.0], "sim_coin": True}}, author="t")
