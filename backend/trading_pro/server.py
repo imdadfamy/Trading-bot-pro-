@@ -131,6 +131,22 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                     return self._json(409, {"error": str(exc)})
                 except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
                     return self._json(400, {"error": str(exc)})
+            if urlsplit(self.path).path == "/validation/freeze":
+                from . import validation
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if size <= 0 or size > 4096:
+                        return self._json(413, {"error": "Invalid request size"})
+                    body = json.loads(self.rfile.read(size))
+                    if body.get("confirm") != validation.FREEZE_PHRASE:
+                        return self._json(409, {"error": f"Confirmation phrase missing or wrong. Type exactly: {validation.FREEZE_PHRASE}"})
+                    overrides = body.get("criteria") if isinstance(body.get("criteria"), dict) else None
+                    start = body.get("new_period_start") if isinstance(body.get("new_period_start"), str) and body.get("new_period_start") else None
+                    record = validation.freeze(service.store, overrides=overrides, new_period_start=start,
+                                               author=self.headers.get("X-Operator-Name", "local-operator"))
+                    return self._json(201, {"record": record})
+                except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+                    return self._json(400, {"error": str(exc)})
             if urlsplit(self.path).path in ("/accounts", "/accounts/test", "/accounts/update", "/accounts/recheck", "/accounts/delete",
                                             "/accounts/systems", "/accounts/main"):
                 route, author = urlsplit(self.path).path, self.headers.get("X-Operator-Name", "local-operator")

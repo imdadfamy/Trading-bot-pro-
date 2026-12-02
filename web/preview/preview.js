@@ -1,9 +1,9 @@
 "use strict";
-const pages = ["Command Center","AI Agents","Skills Library","Market Intelligence","Trading Terminal","Session Analytics","Strategy Lab","AI Memory","Risk Center","API & Integrations","Budget Center","Weekly Report","Accounts","Settings"];
+const pages = ["Command Center","AI Agents","Skills Library","Market Intelligence","Trading Terminal","Session Analytics","Strategy Lab","AI Memory","Risk Center","API & Integrations","Budget Center","Weekly Report","Validation","Accounts","Settings"];
 const endpoints = {
   "AI Agents":"/autopilot/analyses","Skills Library":"/skills","Market Intelligence":"/news/events",
   "Trading Terminal":"/signals","Session Analytics":"/sessions","Strategy Lab":"/backtests",
-  "AI Memory":"/memory","Risk Center":"/dashboard","API & Integrations":"/readiness","Budget Center":"/costs","Weekly Report":"/autopilot/report","Accounts":"/accounts"
+  "AI Memory":"/memory","Risk Center":"/dashboard","API & Integrations":"/readiness","Budget Center":"/costs","Weekly Report":"/autopilot/report","Validation":"/validation","Accounts":"/accounts"
 };
 let reportDays = 7;
 const nav = document.getElementById("navigation");
@@ -43,7 +43,7 @@ const labels = {
   "Command Center":"Vue d'ensemble", "AI Agents":"Agents IA", "Skills Library":"Compétences",
   "Market Intelligence":"Actualités et marché", "Trading Terminal":"Journal des signaux",
   "Session Analytics":"Sessions", "Strategy Lab":"Backtests", "AI Memory":"Mémoire collective",
-  "Risk Center":"Gestion des risques", "API & Integrations":"Intégrations", "Budget Center":"Budget IA", "Weekly Report":"Rapport de collecte", "Accounts":"Comptes", "Settings":"Paramètres"
+  "Risk Center":"Gestion des risques", "API & Integrations":"Intégrations", "Budget Center":"Budget IA", "Weekly Report":"Rapport de collecte", "Validation":"Validation des méthodes", "Accounts":"Comptes", "Settings":"Paramètres"
 };
 const explanations = {
   "AI Agents":"Les analystes IA (graphique, quantitatif, et veilleur pour l'or) donnent leur avis à chaque consultation ; le directeur tranche. Voici ce qu'ils ont dit, « attente » compris, puis ce que leurs avis ont donné.",
@@ -57,6 +57,7 @@ const explanations = {
   "API & Integrations":"Cette page distingue la revue locale possible des conditions encore bloquantes pour les 14 jours en démo.",
   "Budget Center":"Quand les agents sont activés, chaque consultation de l'IA consomme du budget : la dépense réelle est mesurée ici. Un plafond peut être rétabli dans Paramètres.",
   "Accounts":"Les comptes MetaTrader connectés à l'application, démo ou réels. Le type annoncé est toujours vérifié auprès de MetaTrader. Les mots de passe sont chiffrés avec ta session Windows et ne s'affichent plus après l'enregistrement.",
+  "Validation":"Pour chaque méthode : le résultat jour par jour, instrument par instrument et version des réglages par version, le gain net après écart d'achat-vente, glissement et coût de l'IA, la comparaison sur les mêmes moments avec un tirage au hasard et une règle simple, puis un verdict automatique. Les critères sont écrits et figés AVANT la nouvelle période : on ne les change pas après avoir vu les résultats.",
   "Weekly Report":"Ce que les agents ont appris sur la période, instrument par instrument, avec des conclusions dont les règles sont fixées à l'avance. Un fichier est aussi enregistré chaque jour dans le dossier des rapports."
 };
 function node(tag, className, text) {
@@ -623,6 +624,7 @@ async function generic(page,sequence) {
     }
   }
   if(page==="Weekly Report") reportPage(data);
+  if(page==="Validation") validationPage(data);
   if(page==="Budget Center") {const panel=card("Coûts IA enregistrés");labeled(panel,{dépense_totale_usd:data.total_usd,dépense_du_jour_usd:data.today_usd,plafond_actif:data.cap_enabled,plafond_quotidien_usd:data.daily_limit_usd,plafond_expérience_usd:data.experiment_limit_usd,appels:data.calls,nouveaux_appels_bloqués:data.new_model_calls_blocked});if(data.cap_enabled===false)append(panel,info("Aucun plafond : les agents ne s'arrêtent jamais faute de budget. La dépense reste mesurée ici et peut être limitée à tout moment dans les paramètres."));append(content,panel);}
   if(page==="Risk Center") {const panel=card("Contrôle du risque");labeled(panel,{arrêt_des_nouvelles_entrées:data.kill_switch?"ACTIF":"INCONNU",courtier:fr("values",data.broker),mode:fr("values",data.mode),ordres_à_vérifier_à_la_main:data.pending_order_intents,trading_réel_autorisé:data.live_trading});append(panel,info("Le bouton ARRÊT D’URGENCE (en haut de chaque écran) bloque aussitôt toute nouvelle entrée du pilote ; les positions déjà ouvertes gardent leur stop et leur objectif chez le courtier et restent suivies."));append(content,panel);}
   if(page==="API & Integrations") {
@@ -656,6 +658,104 @@ function reportPage(data) {
   const detail=card("Rapport détaillé");
   append(detail,info(data.reading_guide));
   const text=node("pre","report-text",data.markdown);append(detail,text);append(content,detail);
+}
+// ---- Validation of the methods: the numbers, the costs, the comparisons and an automatic verdict from criteria written down before the new period.
+const VERDICT_CHIP = {confirme: "buy", explorer: "wait", insuffisant: "sell", reference: ""};
+const FREEZE_PHRASE = "FIGER LES CRITÈRES DE VALIDATION";
+const CRITERIA_TEXT = {
+  min_trades: v => `au moins ${v.R} trades (méthodes en R) ou ${v.$} (méthodes en dollars)`, min_days: v => `au moins ${v} jours de données`,
+  min_net_after_costs: v => `gain net après coûts supérieur à ${v}`, min_t_days: v => `régularité d'un jour à l'autre (t) d'au moins ${v}`,
+  min_positive_days_share: v => `au moins ${Math.round(v * 100)} % de jours positifs`,
+  max_best_day_share: v => `aucun jour ne fait plus de ${Math.round(v * 100)} % du gain, et le gain reste positif sans le meilleur jour`,
+  max_drawdown_over_net: v => `baisse maximale d'au plus ${v} fois le gain net`,
+  vs_random: v => ({better: "doit battre le tirage au hasard (sur les mêmes moments)", not_worse: "ne doit pas faire pire que le hasard", ignore: "comparaison au hasard ignorée"})[v] || v,
+  vs_simple: v => ({better: "doit battre la règle simple", not_worse: "ne doit pas faire pire que la règle simple", ignore: "comparaison à la règle simple ignorée"})[v] || v,
+  slippage: v => `glissement supposé : ${v.r_per_trade} R par trade (méthodes en R) ; en prix, par côté : ${Object.entries(v.price_per_side || {}).map(([k, x]) => `${k === "default" ? "autres" : k} ${x}`).join(", ")}`,
+  usd_per_r: v => `1 R vaut ${v} $ (pour convertir le coût de l'IA)`
+};
+const validationUnit = m => m.unit === "R" ? "R" : "$";
+function validationComparison(label, item, unit) {
+  if (!item || !item.available) return `${label} : non disponible${item && item.why ? " (" + item.why + ")" : ""}`;
+  if (item.difference == null) return `${label} : trop peu de paires (${item.n})`;
+  const verdict = item.clearly_better ? "nettement mieux" : item.clearly_worse ? "nettement moins bien" : "pas de différence nette";
+  return `${label} : écart moyen ${signed(item.difference, 3)} ${unit} par paire sur ${item.n} paires (intervalle ${signed(item.interval[0], 3)} à ${signed(item.interval[1], 3)}) · ${verdict}${item.underpowered ? " · échantillon faible" : ""}`;
+}
+function validationDetails(m) {
+  const box = node("div", "form"), unit = validationUnit(m), a = m.all;
+  const say = text => append(box, node("div", "report-line", text));
+  say(`${m.verdict.label} — ${m.verdict.phase}. ${(m.verdict.reasons || []).join(" ; ")}`);
+  if (!a.n) { say("Aucun trade pour cette méthode."); return box; }
+  const day = d => d ? `${signed(d.net, 2)} ${unit} (${d.day})` : "—";
+  say(`Résultat brut ${signed(a.gross, 2)} ${unit} − glissement ${num(a.slippage)} ${unit} − coût de l'IA ${num(a.ai_cost_usd)} $ ⇒ net ${signed(a.net, 2)} ${unit}. Moyenne par trade ${signed(a.mean_per_trade, 3)} ${unit} ; pire trade ${signed(a.worst_trade, 2)} ${unit} ; pire jour ${day(a.worst_day)} ; baisse maximale ${num(a.max_drawdown)} ${unit}.`);
+  say(`Dépend-elle d'un seul jour ? Meilleur jour ${day(a.best_day)} = ${a.best_day_share == null ? "—" : Math.round(a.best_day_share * 100) + " %"} du gain ; sans lui : ${signed(a.net_without_best_day, 2)} ${unit}. Jours positifs : ${a.positive_days_share == null ? "—" : Math.round(a.positive_days_share * 100) + " %"} · t des jours ${a.t_days == null ? "—" : num(a.t_days)}.`);
+  say(validationComparison("Face au hasard (mêmes moments)", m.comparison.random, unit));
+  say(validationComparison("Face à la règle simple (mêmes moments)", m.comparison.simple, unit));
+  if (m.candidate !== undefined) {
+    say(`Avant le gel : ${m.exploration.n || 0} trades. Depuis le gel (nouvelle période) : ${m.new_period.n || 0} trades sur ${m.new_period.days || 0} jours${m.new_period.n ? ", net " + signed(m.new_period.net, 2) + " " + unit : ""}. ${m.candidate ? "Retenue au gel." : "Non retenue au gel : ne peut pas être confirmée."}`);
+  }
+  say("Critères : " + m.checks.filter(c => c.applicable).map(c => `${c.ok ? "✔" : "✘"} ${c.name}`).join(" · "));
+  const table = (title, rows, head) => {
+    if (!rows || !rows.length) return;
+    const det = node("details", "more");append(det, node("summary", "", title));
+    rows.forEach(r => append(det, row(head(r))));append(box, det);
+  };
+  table(`Par jour (${a.by_day.length} derniers jours)`, [...a.by_day].reverse(), d => [d.day, `${d.n} trades`, `${signed(d.net, 2)} ${unit}`]);
+  table("Par instrument", a.by_instrument, d => [d.instrument, `${d.n} trades`, `${signed(d.net, 2)} ${unit}`]);
+  table("Par version des réglages", a.by_version, d => [d.version, `${d.n} trades`, `${signed(d.net, 2)} ${unit}`]);
+  return box;
+}
+function validationFreezeForm(data) {
+  const host = node("div", "form");
+  const [startLabel, start] = formLabel("Début de la nouvelle période (UTC ; vide = maintenant)", "text", "");start.placeholder = "2026-12-03T00:00:00+00:00";
+  const [keyLabel, key] = formLabel("Clé opérateur", "password", "");key.autocomplete = "off";
+  const [phraseLabel, phrase] = formLabel(`Pour figer, écris exactement : ${FREEZE_PHRASE}`, "text", "");phrase.autocomplete = "off";
+  const button = node("button", "", data.criteria.frozen ? "Figer un nouveau jeu de critères (nouvelle période)" : "Figer les critères maintenant");button.type = "button";
+  const msg = node("div", "form-note");
+  button.addEventListener("click", async () => {
+    if (phrase.value.trim() !== FREEZE_PHRASE) {msg.textContent = "La phrase ne correspond pas : recopie-la exactement.";return;}
+    button.disabled = true;msg.textContent = "Enregistrement…";
+    try {
+      const body = {confirm: phrase.value.trim()};if (start.value.trim()) body.new_period_start = start.value.trim();
+      await get("/validation/freeze", {method: "POST", headers: {"X-Operator-Key": key.value, "X-Operator-Name": "preview-local", "Content-Type": "application/json"}, body: JSON.stringify(body)});
+      await render("Validation");return;
+    } catch (error) {msg.textContent = friendly(error);}
+    button.disabled = false;
+  });
+  append(host, info("Figer écrit les critères ci-dessus, l'heure de début de la nouvelle période et la liste des méthodes « à explorer » à cet instant. Rien ne peut ensuite être modifié : changer les critères, c'est en figer un nouveau jeu avec un nouveau début, jamais dans le passé. Seules les méthodes retenues au gel peuvent être confirmées, et seulement sur des données postérieures au gel."),
+    startLabel, keyLabel, phraseLabel, button, msg);
+  return host;
+}
+function validationPage(data) {
+  const counts = {confirme: 0, explorer: 0, insuffisant: 0, reference: 0};
+  data.methods.forEach(m => { counts[m.verdict.code] = (counts[m.verdict.code] || 0) + 1; });
+  const crit = data.criteria;
+  const head = card("Critères");
+  const strip = node("div", "pilot-strip");
+  append(strip, node("span", `chip ${crit.frozen ? "buy" : "wait"}`, crit.frozen ? `CRITÈRES FIGÉS · jeu n°${crit.version}` : "CRITÈRES PROVISOIRES · rien n'est figé"));
+  append(head, strip, node("small", "", crit.frozen
+    ? `Figés le ${when(crit.frozen_at)} ; la nouvelle période commence le ${when(crit.new_period_start)}. ${crit.candidates.length} méthode(s) retenue(s) au gel : ${crit.candidates.join(", ") || "aucune"}.`
+    : "Tant que les critères ne sont pas figés, les verdicts sont provisoires et aucune méthode ne peut être « confirmée ». Fige-les avant de laisser tourner la période de vérification."));
+  Object.entries(crit.values).forEach(([k, v]) => append(head, node("div", "report-line", "• " + (CRITERIA_TEXT[k] ? CRITERIA_TEXT[k](v) : `${k} : ${JSON.stringify(v)}`))));
+  append(head, validationFreezeForm(data));
+  append(content, head);
+  if ((data.history || []).length) {
+    const past = card("Jeux de critères déjà figés");
+    data.history.forEach(h => append(past, row([`n°${h.version} · ${h.author}`, `figé le ${when(h.frozen_at)} · nouvelle période dès le ${when(h.new_period_start)} · ${h.candidates} méthode(s) retenue(s)`, ""])));
+    append(content, past);
+  }
+  const sum = card("Verdicts");
+  labeled(sum, {confirmées_sur_une_nouvelle_période: counts.confirme, à_explorer: counts.explorer, insuffisantes: counts.insuffisant, références: counts.reference});
+  append(sum, node("small", "", data.unit_note), node("small", "", data.costs_note), node("small", "", `Coût moyen de l'IA par décision : ${data.ai_cost.per_decision_usd} $.`));
+  append(content, sum);
+  const list = card(`Méthodes (${data.methods.length})`);
+  if (!data.methods.length) append(list, empty("Aucune méthode n'a encore de résultat."));
+  data.methods.forEach(m => {
+    const det = node("details", "more"), sm = node("summary"), a = m.all, unit = validationUnit(m);
+    append(sm, node("span", `chip ${VERDICT_CHIP[m.verdict.code] || ""}`, m.verdict.label.toUpperCase()),
+      node("span", "", ` ${m.label} · ${m.family} · ${a.n || 0} trades · ${a.days || 0} j · net ${a.n ? signed(a.net, 2) : "—"} ${unit}`));
+    append(det, sm, validationDetails(m));append(list, det);
+  });
+  append(content, list);
 }
 // A confirmation that stays on the page (no pop-up that a browser can block): the operator types the phrase under the button.
 function inlineConfirm(host, text, phrase, onConfirm) {

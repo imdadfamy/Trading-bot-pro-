@@ -89,6 +89,9 @@ class ResearchStore:
               mark_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, at TEXT NOT NULL, action TEXT NOT NULL, votes TEXT NOT NULL DEFAULT '{}',
               entry_bar TEXT NOT NULL, entry_mid REAL NOT NULL, entry_spread REAL NOT NULL,
               mid5 REAL, mid15 REAL, mid60 REAL, done INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS validation_criteria (
+              version INTEGER PRIMARY KEY, frozen_at TEXT NOT NULL, new_period_start TEXT NOT NULL, criteria TEXT NOT NULL,
+              candidates TEXT NOT NULL, author TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS accounts (
               account_id TEXT PRIMARY KEY, label TEXT NOT NULL, kind TEXT NOT NULL, login INTEGER NOT NULL, server TEXT NOT NULL,
               access TEXT NOT NULL DEFAULT 'trading', terminal_path TEXT NOT NULL DEFAULT '', secret_source TEXT NOT NULL DEFAULT 'vault',

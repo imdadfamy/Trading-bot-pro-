@@ -77,6 +77,7 @@
     "synthetic.reported": "Étude d'indice synthétique enregistrée",
     "autopilot.mode_changed": "Pilote automatique : mode modifié",
     "autopilot.config_changed": "Pilote automatique : réglage modifié",
+    "validation.frozen": "Validation : critères figés avant la nouvelle période",
     "autopilot.cycle": "Cycle d'analyse automatique terminé",
     "autopilot.decision": "Décision d'un analyste ou d'une règle enregistrée",
     "autopilot.outcome": "Résultat d'une décision simulée mesuré",
