@@ -225,6 +225,20 @@ class FreezeTests(Base):
         self.assertFalse(late["candidate"])
 
 
+class FreezeAllTests(Base):
+    def test_retaining_all_methods_keeps_every_method_but_the_references_and_a_loser_can_then_be_judged_on_the_new_period(self):
+        self.good_method(count=10, per_day=20)
+        for d, k, when, cycle in self.days(10, 20):
+            self.decide("det:graph", when, cycle, -0.5)
+        now = T0 + timedelta(days=11)
+        self.assertEqual(self.freeze(author="t", now=now)["candidates"], ["forced:graph"])
+        record = self.freeze(author="t", now=now + timedelta(seconds=1), retain="all")
+        self.assertEqual(record["candidates"], ["det:graph", "forced:graph"])
+        self.assertTrue(self.method(self.build(now=now + timedelta(days=1)), "det:graph")["candidate"])
+        with self.assertRaises(ValueError):
+            self.freeze(author="t", now=now, retain="some")
+
+
 class FamiliesTests(Base):
     def test_grids_and_range_and_real_orders_are_read_in_dollars_with_their_own_comparisons(self):
         with self.store.journal.connect() as db:

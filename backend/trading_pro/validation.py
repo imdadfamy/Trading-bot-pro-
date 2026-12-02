@@ -356,22 +356,27 @@ def records(store) -> list[dict]:
                 for r in db.execute("SELECT * FROM validation_criteria ORDER BY version")]
 
 
-def freeze(store, *, overrides: dict | None = None, new_period_start: str | None = None, author: str, now: datetime | None = None) -> dict:
-    """Write the criteria down BEFORE the new period: they cannot be edited afterwards, and the methods worth exploring right now are the only ones that
-    can be confirmed. Changing them later means freezing a new set, with a new start that cannot be in the past."""
+def freeze(store, *, overrides: dict | None = None, new_period_start: str | None = None, author: str, now: datetime | None = None,
+           retain: str = "explorer") -> dict:
+    """Write the criteria down BEFORE the new period: they cannot be edited afterwards, and only the methods retained right now can be confirmed
+    (retain="explorer": those worth exploring at this instant; retain="all": every method that exists, so that nothing is chosen with hindsight).
+    Changing them later means freezing a new set, with a new start that cannot be in the past."""
+    if retain not in ("explorer", "all"):
+        raise ValueError("retain must be explorer or all")
     now = now or datetime.now(timezone.utc)
     criteria = merged_criteria(overrides)
     start = _parse(new_period_start) if new_period_start else now
     if (now - start).total_seconds() > 120:
         raise ValueError("La nouvelle période doit commencer maintenant ou plus tard : on ne fige pas des critères après avoir vu les résultats.")
     provisional = build(store, now=now, record=None, criteria=criteria)
-    candidates = sorted(m["id"] for m in provisional["methods"] if m["verdict"]["code"] == "explorer")
+    keep = (lambda m: m["verdict"]["code"] != "reference") if retain == "all" else (lambda m: m["verdict"]["code"] == "explorer")
+    candidates = sorted(m["id"] for m in provisional["methods"] if keep(m))
     previous = records(store)
     version = (previous[-1]["version"] + 1) if previous else 1
     with store.journal.connect() as db:
         db.execute("INSERT INTO validation_criteria(version, frozen_at, new_period_start, criteria, candidates, author) VALUES(?,?,?,?,?,?)",
                    (version, now.isoformat(), start.isoformat(), json.dumps(criteria, sort_keys=True), json.dumps(candidates), author))
-    store.journal.log("validation.frozen", str(version), {"version": version, "new_period_start": start.isoformat(), "candidates": len(candidates), "author": author})
+    store.journal.log("validation.frozen", str(version), {"version": version, "new_period_start": start.isoformat(), "candidates": len(candidates), "retain": retain, "author": author})
     return records(store)[-1]
 
 

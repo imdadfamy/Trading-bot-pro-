@@ -709,20 +709,21 @@ function validationFreezeForm(data) {
   const [startLabel, start] = formLabel("Début de la nouvelle période (UTC ; vide = maintenant)", "text", "");start.placeholder = "2026-12-03T00:00:00+00:00";
   const [keyLabel, key] = formLabel("Clé opérateur", "password", "");key.autocomplete = "off";
   const [phraseLabel, phrase] = formLabel(`Pour figer, écris exactement : ${FREEZE_PHRASE}`, "text", "");phrase.autocomplete = "off";
+  const [allLabel, all] = checkLabel("Retenir toutes les méthodes (rien n'est choisi après coup : aucune ne peut être écartée ni favorisée une fois les résultats connus)", true);
   const button = node("button", "", data.criteria.frozen ? "Figer un nouveau jeu de critères (nouvelle période)" : "Figer les critères maintenant");button.type = "button";
   const msg = node("div", "form-note");
   button.addEventListener("click", async () => {
     if (phrase.value.trim() !== FREEZE_PHRASE) {msg.textContent = "La phrase ne correspond pas : recopie-la exactement.";return;}
     button.disabled = true;msg.textContent = "Enregistrement…";
     try {
-      const body = {confirm: phrase.value.trim()};if (start.value.trim()) body.new_period_start = start.value.trim();
+      const body = {confirm: phrase.value.trim(), retain: all.checked ? "all" : "explorer"};if (start.value.trim()) body.new_period_start = start.value.trim();
       await get("/validation/freeze", {method: "POST", headers: {"X-Operator-Key": key.value, "X-Operator-Name": "preview-local", "Content-Type": "application/json"}, body: JSON.stringify(body)});
       await render("Validation");return;
     } catch (error) {msg.textContent = friendly(error);}
     button.disabled = false;
   });
   append(host, info("Figer écrit les critères ci-dessus, l'heure de début de la nouvelle période et la liste des méthodes « à explorer » à cet instant. Rien ne peut ensuite être modifié : changer les critères, c'est en figer un nouveau jeu avec un nouveau début, jamais dans le passé. Seules les méthodes retenues au gel peuvent être confirmées, et seulement sur des données postérieures au gel."),
-    startLabel, keyLabel, phraseLabel, button, msg);
+    startLabel, allLabel, keyLabel, phraseLabel, button, msg);
   return host;
 }
 function validationPage(data) {

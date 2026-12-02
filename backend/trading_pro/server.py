@@ -143,7 +143,8 @@ def handler_factory(service: Service, operator_key: str | None = None, runner=No
                     overrides = body.get("criteria") if isinstance(body.get("criteria"), dict) else None
                     start = body.get("new_period_start") if isinstance(body.get("new_period_start"), str) and body.get("new_period_start") else None
                     record = validation.freeze(service.store, overrides=overrides, new_period_start=start,
-                                               author=self.headers.get("X-Operator-Name", "local-operator"))
+                                               author=self.headers.get("X-Operator-Name", "local-operator"),
+                                               retain="all" if body.get("retain") == "all" else "explorer")
                     return self._json(201, {"record": record})
                 except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
                     return self._json(400, {"error": str(exc)})
